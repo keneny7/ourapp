@@ -154,13 +154,21 @@ service cloud.firestore {
           'youtubeEmbedUrl',
           'videoId',
           'browserUrl',
+          'searchQuery',
+          'googleSearchUrl',
           'title',
           'isPlaying',
           'currentTime',
           'playbackRate',
+          'updatedBy',
+          'eventId',
+          'syncEpochMs',
           'updatedByUid',
           'updatedByName',
           'memberUids',
+          'screenShareUid',
+          'screenShareName',
+          'screenShareSession',
           'createdAt',
           'updatedAt'
         ])
@@ -175,13 +183,21 @@ service cloud.firestore {
         && data.youtubeEmbedUrl is string && data.youtubeEmbedUrl.size() <= 1000
         && data.videoId is string && data.videoId.size() <= 32
         && data.browserUrl is string && data.browserUrl.size() <= 2000
+        && (!('searchQuery' in data) || (data.searchQuery is string && data.searchQuery.size() <= 300))
+        && (!('googleSearchUrl' in data) || (data.googleSearchUrl is string && data.googleSearchUrl.size() <= 1000))
         && data.title is string && data.title.size() <= 140
         && data.isPlaying is bool
         && (data.currentTime is int || data.currentTime is float) && data.currentTime >= 0
         && (data.playbackRate is int || data.playbackRate is float) && data.playbackRate > 0 && data.playbackRate <= 4
+        && (!('updatedBy' in data) || isValidId(data.updatedBy))
+        && (!('eventId' in data) || (data.eventId is string && data.eventId.size() <= 64))
+        && (!('syncEpochMs' in data) || ((data.syncEpochMs is int || data.syncEpochMs is float) && data.syncEpochMs >= 0))
         && isValidId(data.updatedByUid)
         && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 40
         && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 25 && data.memberUids[0] is string
+        && (!('screenShareUid' in data) || (data.screenShareUid is string && data.screenShareUid.size() <= 128))
+        && (!('screenShareName' in data) || (data.screenShareName is string && data.screenShareName.size() <= 40))
+        && (!('screenShareSession' in data) || (data.screenShareSession is string && data.screenShareSession.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -214,6 +230,90 @@ service cloud.firestore {
         && data.senderColor is string && data.senderColor.size() == 7 && data.senderColor.matches('^#[0-9A-Fa-f]{6}$')
         && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
         && (data.kind == 'chat' || data.kind == 'system')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWebRtcSignal(data, roomCode, signalId) {
+      return data.keys().hasAll([
+          'id',
+          'roomCode',
+          'sharerUid',
+          'viewerUid',
+          'sessionNonce',
+          'offerSdp',
+          'offerType',
+          'answerSdp',
+          'answerType',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'roomCode',
+          'sharerUid',
+          'viewerUid',
+          'sessionNonce',
+          'offerSdp',
+          'offerType',
+          'answerSdp',
+          'answerType',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.id == signalId
+        && data.roomCode == roomCode
+        && isValidId(data.sharerUid)
+        && isValidId(data.viewerUid)
+        && data.sharerUid != data.viewerUid
+        && data.sessionNonce is string && data.sessionNonce.size() >= 1 && data.sessionNonce.size() <= 64
+        && data.offerSdp is string && data.offerSdp.size() <= 20000
+        && data.offerType == 'offer'
+        && data.answerSdp is string && data.answerSdp.size() <= 20000
+        && (data.answerType == '' || data.answerType == 'answer')
+        && (data.status == 'offering' || data.status == 'answered' || data.status == 'ended')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWebRtcCandidate(data, roomCode, signalId, candidateId) {
+      return data.keys().hasAll([
+          'id',
+          'roomCode',
+          'signalId',
+          'sharerUid',
+          'viewerUid',
+          'senderUid',
+          'role',
+          'candidate',
+          'sdpMid',
+          'sdpMLineIndex',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'roomCode',
+          'signalId',
+          'sharerUid',
+          'viewerUid',
+          'senderUid',
+          'role',
+          'candidate',
+          'sdpMid',
+          'sdpMLineIndex',
+          'createdAt'
+        ])
+        && data.id == candidateId
+        && data.roomCode == roomCode
+        && data.signalId == signalId
+        && isValidId(data.sharerUid)
+        && isValidId(data.viewerUid)
+        && isValidId(data.senderUid)
+        && (data.role == 'offer' || data.role == 'answer')
+        && data.candidate is string && data.candidate.size() <= 2000
+        && data.sdpMid is string && data.sdpMid.size() <= 128
+        && data.sdpMLineIndex is int && data.sdpMLineIndex >= 0
         && data.createdAt is timestamp;
     }
 
@@ -546,6 +646,7 @@ service cloud.firestore {
         && isValidTheaterRoom(incoming(), roomCode)
         && incoming().hostUid == request.auth.uid
         && incoming().updatedByUid == request.auth.uid
+        && (!('updatedBy' in incoming()) || incoming().updatedBy == request.auth.uid)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -560,6 +661,7 @@ service cloud.firestore {
           (
             (existing().controlMode == 'shared' || existing().hostUid == request.auth.uid)
             && incoming().updatedByUid == request.auth.uid
+            && (!('updatedBy' in incoming()) || incoming().updatedBy == request.auth.uid)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'isSolo',
               'controlMode',
@@ -568,15 +670,42 @@ service cloud.firestore {
               'youtubeEmbedUrl',
               'videoId',
               'browserUrl',
+              'searchQuery',
+              'googleSearchUrl',
               'title',
               'isPlaying',
               'currentTime',
               'playbackRate',
+              'updatedBy',
+              'eventId',
+              'syncEpochMs',
               'updatedByUid',
               'updatedByName',
               'memberUids',
+              'screenShareUid',
+              'screenShareName',
+              'screenShareSession',
               'updatedAt'
             ])
+          )
+          ||
+          (
+            (request.auth.uid in existing().memberUids)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'screenShareUid',
+              'screenShareName',
+              'screenShareSession',
+              'updatedBy',
+              'updatedByUid',
+              'updatedByName',
+              'updatedAt'
+            ])
+            && incoming().updatedByUid == request.auth.uid
+            && (!('updatedBy' in incoming()) || incoming().updatedBy == request.auth.uid)
+            && (
+              incoming().screenShareUid == request.auth.uid
+              || (incoming().screenShareUid == '' && existing().screenShareUid == request.auth.uid)
+            )
           )
           ||
           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
@@ -605,6 +734,96 @@ service cloud.firestore {
 
         allow update: if false;
         allow delete: if false;
+      }
+
+      match /signals/{signalId} {
+        allow get: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && (
+            (resource == null && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids))
+            || (resource != null && (existing().sharerUid == request.auth.uid || existing().viewerUid == request.auth.uid))
+          );
+
+        allow list: if isSignedIn()
+          && resource.data.roomCode == roomCode
+          && (resource.data.sharerUid == request.auth.uid || resource.data.viewerUid == request.auth.uid);
+
+        allow create: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && isValidWebRtcSignal(incoming(), roomCode, signalId)
+          && incoming().sharerUid == request.auth.uid
+          && incoming().status == 'offering'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids);
+
+        allow update: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && isValidWebRtcSignal(incoming(), roomCode, signalId)
+          && incoming().id == existing().id
+          && incoming().roomCode == existing().roomCode
+          && incoming().sharerUid == existing().sharerUid
+          && incoming().viewerUid == existing().viewerUid
+          && incoming().sessionNonce == existing().sessionNonce
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              existing().viewerUid == request.auth.uid
+              && existing().status == 'offering'
+              && incoming().status == 'answered'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['answerSdp', 'answerType', 'status', 'updatedAt'])
+            )
+            ||
+            (
+              (existing().sharerUid == request.auth.uid || existing().viewerUid == request.auth.uid)
+              && incoming().status == 'ended'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(signalId)
+          && (existing().sharerUid == request.auth.uid || existing().viewerUid == request.auth.uid);
+
+        match /candidates/{candidateId} {
+          allow get: if isSignedIn()
+            && isValidRoomCode(roomCode)
+            && isValidId(signalId)
+            && isValidId(candidateId)
+            && (
+              get(/databases/$(database)/documents/rooms/$(roomCode)/signals/$(signalId)).data.sharerUid == request.auth.uid
+              || get(/databases/$(database)/documents/rooms/$(roomCode)/signals/$(signalId)).data.viewerUid == request.auth.uid
+            );
+
+          allow list: if isSignedIn()
+            && (resource.data.sharerUid == request.auth.uid || resource.data.viewerUid == request.auth.uid);
+
+          allow create: if isSignedIn()
+            && isValidRoomCode(roomCode)
+            && isValidId(signalId)
+            && isValidId(candidateId)
+            && isValidWebRtcCandidate(incoming(), roomCode, signalId, candidateId)
+            && incoming().senderUid == request.auth.uid
+            && (incoming().senderUid == incoming().sharerUid || incoming().senderUid == incoming().viewerUid)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/rooms/$(roomCode)/signals/$(signalId))
+            && get(/databases/$(database)/documents/rooms/$(roomCode)/signals/$(signalId)).data.sharerUid == incoming().sharerUid
+            && get(/databases/$(database)/documents/rooms/$(roomCode)/signals/$(signalId)).data.viewerUid == incoming().viewerUid;
+
+          allow update: if false;
+          allow delete: if isSignedIn()
+            && isValidRoomCode(roomCode)
+            && isValidId(signalId)
+            && isValidId(candidateId)
+            && (existing().sharerUid == request.auth.uid || existing().viewerUid == request.auth.uid);
+        }
       }
     }
 

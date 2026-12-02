@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tmovies-pwa-v1';
+const CACHE_NAME = 'tmovies-pwa-v2';
 const APP_SHELL_ASSETS = [
   '/',
   '/manifest.json',
@@ -41,10 +41,13 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never intercept Socket.io, API proxy, or search endpoints
+  // Never intercept Socket.io, API proxy, search endpoints, or Vite dev modules
   if (
     url.pathname.startsWith('/api/') ||
-    url.pathname.startsWith('/socket.io/')
+    url.pathname.startsWith('/socket.io/') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/node_modules/')
   ) {
     return;
   }

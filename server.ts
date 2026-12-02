@@ -930,6 +930,78 @@ ${bridge}
     }
   });
 
+  // Check whether an external URL allows iframe embedding or blocks via X-Frame-Options / CSP / DNS
+  app.get('/api/browser/check-embed', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) {
+      res.json({ embeddable: false, reason: 'No URL provided.' });
+      return;
+    }
+
+    let target: URL;
+    try {
+      target = await assertSafeExternalUrl(rawUrl);
+    } catch (err) {
+      res.json({
+        embeddable: false,
+        reason: err instanceof Error ? err.message : 'Invalid or unreachable URL.',
+      });
+      return;
+    }
+
+    try {
+      const upstream = await fetch(target.toString(), {
+        method: 'GET',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(4500),
+        headers: {
+          'User-Agent': DESKTOP_USER_AGENT,
+          'Accept-Language': 'en-US,en;q=0.9',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      });
+      await upstream.body?.cancel().catch(() => {});
+
+      const xfo = (upstream.headers.get('x-frame-options') || '').toLowerCase();
+      if (xfo.includes('deny') || xfo.includes('sameorigin')) {
+        res.json({
+          embeddable: false,
+          reason: `This site sets X-Frame-Options: ${xfo.toUpperCase()} and blocks in-app frames.`,
+        });
+        return;
+      }
+
+      const csp = (upstream.headers.get('content-security-policy') || '').toLowerCase();
+      const faMatch = csp.match(/frame-ancestors\s+([^;]+)/i);
+      if (faMatch && faMatch[1]) {
+        const policy = faMatch[1].trim();
+        const tokens = policy.split(/\s+/);
+        if (!tokens.includes('*')) {
+          res.json({
+            embeddable: false,
+            reason: 'This site enforces CSP frame-ancestors and refuses iframe embedding.',
+          });
+          return;
+        }
+      }
+
+      if (upstream.status >= 400) {
+        res.json({
+          embeddable: false,
+          reason: `Site returned HTTP ${upstream.status}. Open it in a normal browser tab and stream it here.`,
+        });
+        return;
+      }
+
+      res.json({ embeddable: true, finalUrl: upstream.url || target.toString() });
+    } catch {
+      res.json({
+        embeddable: false,
+        reason: 'Site refused to connect or failed DNS lookup inside the frame.',
+      });
+    }
+  });
+
   // Live Shared Browser Proxy with SSRF protection & bidirectional JS injection bridge
   app.get('/api/browser/proxy', async (req, res) => {
     const rawUrl = String(req.query.url || 'https://www.google.com').trim();

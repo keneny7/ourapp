@@ -127,15 +127,52 @@ export interface FirestoreTheaterRoom {
   youtubeEmbedUrl: string;
   videoId: string;
   browserUrl: string;
+  searchQuery?: string;
+  googleSearchUrl?: string;
   title: string;
   isPlaying: boolean;
   currentTime: number;
   playbackRate: number;
+  updatedBy?: string;
+  eventId?: string;
+  syncEpochMs?: number;
   updatedByUid: string;
   updatedByName: string;
   memberUids: string[];
+  screenShareUid?: string;
+  screenShareName?: string;
+  screenShareSession?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface WebRTCSignalDoc {
+  id: string;
+  roomCode: string;
+  sharerUid: string;
+  viewerUid: string;
+  sessionNonce: string;
+  offerSdp: string;
+  offerType: 'offer';
+  answerSdp: string;
+  answerType: '' | 'answer';
+  status: 'offering' | 'answered' | 'ended';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface WebRTCIceCandidateDoc {
+  id: string;
+  roomCode: string;
+  signalId: string;
+  sharerUid: string;
+  viewerUid: string;
+  senderUid: string;
+  role: 'offer' | 'answer';
+  candidate: string;
+  sdpMid: string;
+  sdpMLineIndex: number;
+  createdAt?: unknown;
 }
 
 export interface FirestoreTheaterMessage {

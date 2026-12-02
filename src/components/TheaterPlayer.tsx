@@ -36,45 +36,8 @@ import type {
   UserAgentMode,
 } from '../types/watchparty';
 import { formatTimecode, looksLikeUrl, parseMediaUrl } from '../utils/mediaParser';
+import { loadYouTubeIframeAPI, type YTPlayerInstance } from '../utils/youtubeApi';
 import { LiveChatPanel } from './LiveChatPanel';
-
-declare global {
-  interface Window {
-    YT?: {
-      Player: new (
-        element: HTMLElement | string,
-        config: {
-          videoId?: string;
-          playerVars?: Record<string, number | string>;
-          events?: {
-            onReady?: (e: { target: YTPlayerInstance }) => void;
-            onStateChange?: (e: { data: number; target: YTPlayerInstance }) => void;
-          };
-        }
-      ) => YTPlayerInstance;
-      PlayerState?: {
-        ENDED: number;
-        PLAYING: number;
-        PAUSED: number;
-        BUFFERING: number;
-      };
-    };
-    onYouTubeIframeAPIReady?: () => void;
-  }
-}
-
-interface YTPlayerInstance {
-  playVideo: () => void;
-  pauseVideo: () => void;
-  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
-  loadVideoById: (videoId: string, startSeconds?: number) => void;
-  getCurrentTime: () => number;
-  getDuration: () => number;
-  setVolume: (volume: number) => void;
-  mute: () => void;
-  unMute: () => void;
-  destroy: () => void;
-}
 
 interface TheaterPlayerProps {
   media: MediaState;
@@ -120,26 +83,6 @@ interface TheaterPlayerProps {
 }
 
 const LANDSCAPE_EMOJIS = ['❤️', '🔥', '😂', '😮', '🍿'];
-
-let ytApiPromise: Promise<void> | null = null;
-function loadYouTubeIframeApi(): Promise<void> {
-  if (window.YT?.Player) return Promise.resolve();
-  if (ytApiPromise) return ytApiPromise;
-
-  ytApiPromise = new Promise((resolve) => {
-    const prev = window.onYouTubeIframeAPIReady;
-    window.onYouTubeIframeAPIReady = () => {
-      prev?.();
-      resolve();
-    };
-    const script = document.createElement('script');
-    script.src = 'https://www.youtube.com/iframe_api';
-    script.async = true;
-    document.head.appendChild(script);
-  });
-
-  return ytApiPromise;
-}
 
 export const TheaterPlayer: React.FC<TheaterPlayerProps> = ({
   media,
@@ -301,7 +244,7 @@ export const TheaterPlayer: React.FC<TheaterPlayerProps> = ({
     let cancelled = false;
     const targetVideoId = media.videoId;
 
-    loadYouTubeIframeApi().then(() => {
+    loadYouTubeIframeAPI().then(() => {
       if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
 
       if (ytPlayerRef.current && loadedYtIdRef.current === targetVideoId) {

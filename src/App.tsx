@@ -50,6 +50,9 @@ export default function App() {
     pendingSearchQuery,
     setPendingSearchQuery,
     joinRequests,
+    localScreenStream,
+    remoteScreenStream,
+    screenShareError,
     openSoloTheater,
     createInviteRoom,
     joinRoomByCode,
@@ -58,10 +61,14 @@ export default function App() {
     loadYouTubeLink,
     syncYouTubePlayback,
     loadBrowserUrl,
+    syncGoogleSearch,
+    loadAnyLinkTogether,
     toggleControlMode,
     sendRoomMessage,
     requestJoinFriendRoom,
     respondJoinRequest,
+    startScreenShare,
+    stopScreenShare,
   } = useFirestoreTheater(
     profile,
     updateUserRoomPresence,
@@ -230,6 +237,11 @@ export default function App() {
             onClearInitialSearch={() => setPendingSearchQuery('')}
             isFullscreen={isFullscreen}
             onToggleFullscreen={handleToggleFullscreen}
+            localScreenStream={localScreenStream}
+            remoteScreenStream={remoteScreenStream}
+            screenShareError={screenShareError}
+            onStartScreenShare={startScreenShare}
+            onStopScreenShare={stopScreenShare}
             onWatchSolo={(initialInput?: string) => {
               triggerHaptic(12);
               return openSoloTheater(initialInput);
@@ -244,6 +256,8 @@ export default function App() {
             onLoadYouTubeLink={loadYouTubeLink}
             onSyncYouTubePlayback={syncYouTubePlayback}
             onLoadBrowserUrl={loadBrowserUrl}
+            onSyncGoogleSearch={syncGoogleSearch}
+            onLoadAnyLinkTogether={loadAnyLinkTogether}
             onToggleControlMode={toggleControlMode}
             onSendMessage={sendRoomMessage}
             onTogglePrivacy={handleTogglePrivacy}

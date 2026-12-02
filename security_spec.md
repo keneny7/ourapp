@@ -5,6 +5,8 @@
 2. A `UsernameClaim` at `/usernames/{username}` must match `^[a-z0-9_]{3,20}$`, can only be created once for an unclaimed username by the matching `uid == request.auth.uid`, and cannot be hijacked.
 3. A `Friendship` at `/friendships/{pairId}` uses deterministic sorted pair key `uid1 + '_' + uid2` (`uid1 < uid2`), can only be read/listed by `uid1` or `uid2`, can only be created in `pending` state by `requesterUid == request.auth.uid`, and can only be accepted (`pending` -> `accepted`) by the non-requester participant.
 4. A `PingPongMatch` at `/pingPongMatches/{matchId}` is immutable after creation (`update` and `delete` denied), can only be created by one of the two players (`player1Uid` or `player2Uid`), and requires `winnerUid` to be one of the two players.
+5. A `TheaterRoom` at `/rooms/{roomCode}` restricts playback/search/browser updates to either room host or any member when `controlMode == 'shared'`, enforces `updatedBy == request.auth.uid` and `updatedAt == request.time`, and restricts screen-share takeover to room members starting/stopping their own stream.
+6. A `WebRTCSignal` at `/rooms/{roomCode}/signals/{signalId}` and its `/candidates/{candidateId}` subcollection can only be created/read/updated by the two peers (`sharerUid`, `viewerUid`) who belong to the parent room.
 
 ## 2. Adversarial Payloads (Dirty Dozen)
 1. **Unauthenticated profile read**: Unauthenticated `get /users/abc` -> `PERMISSION_DENIED`.
@@ -19,3 +21,5 @@
 10. **Immutable field tampering**: User A updates `uid1` or `createdAt` on `/friendships/a_b` -> `PERMISSION_DENIED`.
 11. **Fake match winner**: User C creates `/pingPongMatches/m1` between A and B -> `PERMISSION_DENIED`.
 12. **Match tampering**: Player 1 updates `player1Score` on an existing `/pingPongMatches/m1` -> `PERMISSION_DENIED`.
+13. **WebRTC signal hijack**: Non-participant User C reads or overwrites SDP answer on `/rooms/TM1234/signals/a_b_1` -> `PERMISSION_DENIED`.
+

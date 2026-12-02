@@ -10,6 +10,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { toTimestampMillis } from './useTmoviesAuthAndFriends';
@@ -20,10 +21,27 @@ import type {
   RoomPrivacy,
   TheaterSyncTab,
   UserProfile,
+  WebRTCIceCandidateDoc,
+  WebRTCSignalDoc,
 } from '../types/tmovies';
-import { extractYouTubeId, isDirectVideoUrl, looksLikeUrl } from '../utils/mediaParser';
+import {
+  buildGoogleSearchIguUrl,
+  extractYouTubeId,
+  isDirectVideoUrl,
+  looksLikeUrl,
+  normalizeExternalUrl,
+} from '../utils/mediaParser';
+
+export { buildGoogleSearchIguUrl, normalizeExternalUrl };
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
 
 export function generateInviteCode(prefix = 'TM'): string {
   let suffix = '';
@@ -33,15 +51,12 @@ export function generateInviteCode(prefix = 'TM'): string {
   return `${prefix}${suffix}`;
 }
 
-export function normalizeInviteCode(raw: string): string {
-  return raw.trim().toUpperCase().replace(/[\s-]+/g, '');
+export function generateEventId(): string {
+  return `evt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-export function normalizeExternalUrl(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return 'https://www.wikipedia.org';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
+export function normalizeInviteCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[\s-]+/g, '');
 }
 
 export function useFirestoreTheater(
@@ -56,12 +71,40 @@ export function useFirestoreTheater(
   const [joinRequests, setJoinRequests] = useState<JoinRequestNotification[]>([]);
   const [roomError, setRoomError] = useState<string | null>(null);
 
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
+  const [remoteScreenStream, setRemoteScreenStream] = useState<MediaStream | null>(null);
+  const [screenShareError, setScreenShareError] = useState<string | null>(null);
+
   const profileRef = useRef<UserProfile | null>(profile);
   const onEnterRef = useRef(onAutoEnterTheater);
+  const localScreenStreamRef = useRef<MediaStream | null>(null);
+  const activeCodeRef = useRef<string | null>(null);
+  const sharerSessionRef = useRef<string>('');
+  const broadcasterPcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const broadcasterUnsubsRef = useRef<Map<string, Unsubscribe[]>>(new Map());
+
   profileRef.current = profile;
   onEnterRef.current = onAutoEnterTheater;
+  localScreenStreamRef.current = localScreenStream;
+  activeCodeRef.current = activeCode;
 
-  // Listen to active theater room document in real time
+  const cleanupBroadcasterPeers = useCallback(() => {
+    for (const pc of broadcasterPcsRef.current.values()) {
+      try {
+        pc.close();
+      } catch {
+        // ignore
+      }
+    }
+    broadcasterPcsRef.current.clear();
+
+    for (const unsubs of broadcasterUnsubsRef.current.values()) {
+      unsubs.forEach((u) => u());
+    }
+    broadcasterUnsubsRef.current.clear();
+  }, []);
+
+  // Listen to active theater room document & chat messages in real time
   useEffect(() => {
     if (!activeCode || !profile) {
       setRoom(null);
@@ -76,8 +119,9 @@ export function useFirestoreTheater(
         if (snap.exists()) {
           const data = snap.data() as FirestoreTheaterRoom;
           setRoom(data);
-          const sourceLabel =
-            data.activeTab === 'youtube'
+          const sourceLabel = data.screenShareUid
+            ? 'screenshare'
+            : data.activeTab === 'youtube'
               ? 'youtube'
               : data.activeTab === 'browser' && isDirectVideoUrl(data.browserUrl)
                 ? 'direct'
@@ -194,6 +238,411 @@ export function useFirestoreTheater(
     };
   }, [profile?.uid]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Broadcaster WebRTC effect: whenever local user is sharing screen, create offer+ICE for each room member
+  useEffect(() => {
+    if (!room || !profile || !localScreenStream) {
+      cleanupBroadcasterPeers();
+      return;
+    }
+    if (room.screenShareUid !== profile.uid || !room.screenShareSession) {
+      return;
+    }
+
+    const code = room.code;
+    const sessionNonce = room.screenShareSession;
+    const targetViewers = room.memberUids.filter((uid) => uid && uid !== profile.uid);
+
+    // Clean up any peers for users who left
+    for (const [key, pc] of broadcasterPcsRef.current.entries()) {
+      const stillNeeded = targetViewers.some((vUid) => key === `${vUid}_${sessionNonce}`);
+      if (!stillNeeded) {
+        try {
+          pc.close();
+        } catch {
+          // ignore
+        }
+        broadcasterPcsRef.current.delete(key);
+        const unsubs = broadcasterUnsubsRef.current.get(key) || [];
+        unsubs.forEach((u) => u());
+        broadcasterUnsubsRef.current.delete(key);
+      }
+    }
+
+    targetViewers.forEach((viewerUid) => {
+      const peerKey = `${viewerUid}_${sessionNonce}`;
+      if (broadcasterPcsRef.current.has(peerKey)) return;
+
+      const signalId = `${profile.uid}_${viewerUid}_${sessionNonce}`;
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      broadcasterPcsRef.current.set(peerKey, pc);
+
+      localScreenStream.getTracks().forEach((track) => {
+        pc.addTrack(track, localScreenStream);
+      });
+
+      const pendingRemoteIce: RTCIceCandidateInit[] = [];
+      const pendingLocalIce: Array<{
+        candId: string;
+        docData: Omit<WebRTCIceCandidateDoc, 'createdAt'>;
+      }> = [];
+      const seenCandidateIds = new Set<string>();
+      let signalCreated = false;
+      let remoteDescSet = false;
+
+      const writeCandidate = (candId: string, docData: Omit<WebRTCIceCandidateDoc, 'createdAt'>) => {
+        void setDoc(doc(db, 'rooms', code, 'signals', signalId, 'candidates', candId), {
+          ...docData,
+          createdAt: serverTimestamp(),
+        }).catch((err) => {
+          console.error('Failed to write offer ICE candidate:', err);
+        });
+      };
+
+      pc.onicecandidate = (event) => {
+        if (!event.candidate) return;
+        const candId = `cand_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const candDoc: Omit<WebRTCIceCandidateDoc, 'createdAt'> = {
+          id: candId,
+          roomCode: code,
+          signalId,
+          sharerUid: profile.uid,
+          viewerUid,
+          senderUid: profile.uid,
+          role: 'offer',
+          candidate: event.candidate.candidate.slice(0, 1950),
+          sdpMid: (event.candidate.sdpMid || '').slice(0, 120),
+          sdpMLineIndex:
+            typeof event.candidate.sdpMLineIndex === 'number' && event.candidate.sdpMLineIndex >= 0
+              ? event.candidate.sdpMLineIndex
+              : 0,
+        };
+        if (signalCreated) {
+          writeCandidate(candId, candDoc);
+        } else {
+          pendingLocalIce.push({ candId, docData: candDoc });
+        }
+      };
+
+      const signalRef = doc(db, 'rooms', code, 'signals', signalId);
+      const unsubs: Unsubscribe[] = [];
+      broadcasterUnsubsRef.current.set(peerKey, unsubs);
+
+      void (async () => {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+
+          const signalDoc: Omit<WebRTCSignalDoc, 'createdAt' | 'updatedAt'> = {
+            id: signalId,
+            roomCode: code,
+            sharerUid: profile.uid,
+            viewerUid,
+            sessionNonce,
+            offerSdp: (offer.sdp || '').slice(0, 19500),
+            offerType: 'offer',
+            answerSdp: '',
+            answerType: '',
+            status: 'offering',
+          };
+
+          await setDoc(signalRef, {
+            ...signalDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          signalCreated = true;
+
+          while (pendingLocalIce.length > 0) {
+            const item = pendingLocalIce.shift();
+            if (item) writeCandidate(item.candId, item.docData);
+          }
+
+          const unsubSignal = onSnapshot(
+            signalRef,
+            async (snap) => {
+              if (!snap.exists()) return;
+              const data = snap.data() as WebRTCSignalDoc;
+              if (data.status === 'answered' && data.answerSdp && !remoteDescSet) {
+                try {
+                  remoteDescSet = true;
+                  await pc.setRemoteDescription({ type: 'answer', sdp: data.answerSdp });
+                  while (pendingRemoteIce.length > 0) {
+                    const c = pendingRemoteIce.shift();
+                    if (c) await pc.addIceCandidate(c).catch(() => {});
+                  }
+                } catch (err) {
+                  remoteDescSet = false;
+                  console.error('Broadcaster setRemoteDescription failed:', err);
+                }
+              }
+            },
+            (err) => {
+              console.error('Broadcaster signal snapshot error:', err);
+            }
+          );
+
+          const candQ = query(
+            collection(db, 'rooms', code, 'signals', signalId, 'candidates'),
+            where('sharerUid', '==', profile.uid)
+          );
+          const unsubCands = onSnapshot(
+            candQ,
+            (snap) => {
+              snap.docs.forEach((d) => {
+                if (seenCandidateIds.has(d.id)) return;
+                seenCandidateIds.add(d.id);
+                const c = d.data() as WebRTCIceCandidateDoc;
+                if (c.role !== 'answer' || !c.candidate) return;
+                const init: RTCIceCandidateInit = {
+                  candidate: c.candidate,
+                  sdpMid: c.sdpMid || null,
+                  sdpMLineIndex: c.sdpMLineIndex,
+                };
+                if (remoteDescSet) {
+                  void pc.addIceCandidate(init).catch(() => {});
+                } else {
+                  pendingRemoteIce.push(init);
+                }
+              });
+            },
+            (err) => {
+              console.error('Broadcaster candidate listener error:', err);
+            }
+          );
+
+          unsubs.push(unsubSignal, unsubCands);
+        } catch (err) {
+          console.error('WebRTC broadcaster offer creation failed:', err);
+        }
+      })();
+    });
+  }, [cleanupBroadcasterPeers, localScreenStream, profile, room]);
+
+  // Viewer WebRTC effect: whenever another user in the room is sharing screen, accept offer & receive stream
+  useEffect(() => {
+    if (!room || !profile || !room.screenShareUid || room.screenShareUid === profile.uid || !room.screenShareSession) {
+      setRemoteScreenStream(null);
+      return;
+    }
+
+    const code = room.code;
+    const sharerUid = room.screenShareUid;
+    const sessionNonce = room.screenShareSession;
+    const signalId = `${sharerUid}_${profile.uid}_${sessionNonce}`;
+    const signalRef = doc(db, 'rooms', code, 'signals', signalId);
+
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const incomingStream = new MediaStream();
+    const pendingOfferIce: RTCIceCandidateInit[] = [];
+    const seenCandidateIds = new Set<string>();
+    let remoteOfferApplied = false;
+    let answerSent = false;
+
+    pc.ontrack = (event) => {
+      if (event.streams && event.streams[0]) {
+        setRemoteScreenStream(event.streams[0]);
+      } else if (event.track) {
+        incomingStream.addTrack(event.track);
+        setRemoteScreenStream(new MediaStream(incomingStream.getTracks()));
+      }
+    };
+
+    pc.onicecandidate = (event) => {
+      if (!event.candidate) return;
+      const candId = `cand_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const candDoc: Omit<WebRTCIceCandidateDoc, 'createdAt'> = {
+        id: candId,
+        roomCode: code,
+        signalId,
+        sharerUid,
+        viewerUid: profile.uid,
+        senderUid: profile.uid,
+        role: 'answer',
+        candidate: event.candidate.candidate.slice(0, 1950),
+        sdpMid: (event.candidate.sdpMid || '').slice(0, 120),
+        sdpMLineIndex:
+          typeof event.candidate.sdpMLineIndex === 'number' && event.candidate.sdpMLineIndex >= 0
+            ? event.candidate.sdpMLineIndex
+            : 0,
+      };
+      void setDoc(doc(db, 'rooms', code, 'signals', signalId, 'candidates', candId), {
+        ...candDoc,
+        createdAt: serverTimestamp(),
+      }).catch((err) => {
+        console.error('Failed to write answer ICE candidate:', err);
+      });
+    };
+
+    const unsubSignal = onSnapshot(
+      signalRef,
+      async (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as WebRTCSignalDoc;
+        if (data.status === 'ended') {
+          setRemoteScreenStream(null);
+          return;
+        }
+        if (data.offerSdp && !remoteOfferApplied && !answerSent) {
+          try {
+            remoteOfferApplied = true;
+            await pc.setRemoteDescription({ type: 'offer', sdp: data.offerSdp });
+            while (pendingOfferIce.length > 0) {
+              const c = pendingOfferIce.shift();
+              if (c) await pc.addIceCandidate(c).catch(() => {});
+            }
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            answerSent = true;
+
+            await updateDoc(signalRef, {
+              answerSdp: (answer.sdp || '').slice(0, 19500),
+              answerType: 'answer',
+              status: 'answered',
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            remoteOfferApplied = false;
+            answerSent = false;
+            console.error('Viewer SDP answer failed:', err);
+          }
+        }
+      },
+      (err) => {
+        console.error('Viewer signal snapshot error:', err);
+      }
+    );
+
+    const candQ = query(
+      collection(db, 'rooms', code, 'signals', signalId, 'candidates'),
+      where('viewerUid', '==', profile.uid)
+    );
+    const unsubCands = onSnapshot(
+      candQ,
+      (snap) => {
+        snap.docs.forEach((d) => {
+          if (seenCandidateIds.has(d.id)) return;
+          seenCandidateIds.add(d.id);
+          const c = d.data() as WebRTCIceCandidateDoc;
+          if (c.role !== 'offer' || !c.candidate) return;
+          const init: RTCIceCandidateInit = {
+            candidate: c.candidate,
+            sdpMid: c.sdpMid || null,
+            sdpMLineIndex: c.sdpMLineIndex,
+          };
+          if (remoteOfferApplied) {
+            void pc.addIceCandidate(init).catch(() => {});
+          } else {
+            pendingOfferIce.push(init);
+          }
+        });
+      },
+      (err) => {
+        console.error('Viewer candidate listener error:', err);
+      }
+    );
+
+    return () => {
+      unsubSignal();
+      unsubCands();
+      try {
+        pc.close();
+      } catch {
+        // ignore
+      }
+      setRemoteScreenStream(null);
+    };
+  }, [profile, room?.code, room?.screenShareSession, room?.screenShareUid]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const stopScreenShare = useCallback(async () => {
+    const stream = localScreenStreamRef.current;
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      setLocalScreenStream(null);
+    }
+    cleanupBroadcasterPeers();
+
+    const user = profileRef.current;
+    const code = activeCodeRef.current;
+    if (user && code) {
+      try {
+        await updateDoc(doc(db, 'rooms', code), {
+          screenShareUid: '',
+          screenShareName: '',
+          screenShareSession: '',
+          updatedBy: user.uid,
+          updatedByUid: user.uid,
+          updatedByName: user.displayName,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        console.error('Failed to clear screen share state:', err);
+      }
+    }
+    sharerSessionRef.current = '';
+  }, [cleanupBroadcasterPeers]);
+
+  const startScreenShare = useCallback(async () => {
+    const user = profileRef.current;
+    const code = activeCodeRef.current;
+    if (!user || !code) return;
+    setScreenShareError(null);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      setScreenShareError('Screen sharing is not supported on this mobile browser. Use desktop Chrome/Edge/Safari or Android Chrome.');
+      return;
+    }
+
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: true,
+        });
+      } catch (audioErr) {
+        if (audioErr instanceof DOMException && audioErr.name === 'NotAllowedError') {
+          throw audioErr;
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false,
+        });
+      }
+
+      if (localScreenStreamRef.current) {
+        localScreenStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+
+      const sessionNonce = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      sharerSessionRef.current = sessionNonce;
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          void stopScreenShare();
+        };
+      }
+
+      setLocalScreenStream(stream);
+
+      await updateDoc(doc(db, 'rooms', code), {
+        screenShareUid: user.uid,
+        screenShareName: user.displayName.slice(0, 40),
+        screenShareSession: sessionNonce,
+        updatedBy: user.uid,
+        updatedByUid: user.uid,
+        updatedByName: user.displayName,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
+        setScreenShareError('Screen share permission cancelled.');
+      } else {
+        setScreenShareError(err instanceof Error ? err.message : 'Could not start screen sharing.');
+      }
+    }
+  }, [stopScreenShare]);
+
   const createRoomInFirestore = useCallback(
     async (options: { isSolo: boolean; initialInput?: string }): Promise<{ ok: boolean; code?: string; error?: string }> => {
       const user = profileRef.current;
@@ -207,6 +656,8 @@ export function useFirestoreTheater(
       let youtubeEmbedUrl = 'https://www.youtube.com/embed/aqz-KE-bpKQ';
       let videoId = 'aqz-KE-bpKQ';
       let browserUrl = 'https://archive.org/details/feature_films';
+      let searchQuery = 'watch free movies public domain';
+      let googleSearchUrl = buildGoogleSearchIguUrl(searchQuery);
       let title = options.isSolo ? 'Solo Screening Room' : `Room ${code}`;
       let isPlaying = false;
 
@@ -226,10 +677,15 @@ export function useFirestoreTheater(
           isPlaying = isDirectVideoUrl(browserUrl);
         } else {
           activeTab = 'search';
-          title = `Search: ${raw.slice(0, 80)}`;
+          searchQuery = raw.slice(0, 300);
+          googleSearchUrl = buildGoogleSearchIguUrl(searchQuery);
+          title = `Google: ${raw.slice(0, 80)}`;
           setPendingSearchQuery(raw);
         }
       }
+
+      const nowEpoch = Date.now();
+      const evtId = generateEventId();
 
       const payload: FirestoreTheaterRoom = {
         code,
@@ -242,16 +698,23 @@ export function useFirestoreTheater(
         youtubeEmbedUrl,
         videoId,
         browserUrl,
+        searchQuery,
+        googleSearchUrl,
         title,
         isPlaying,
         currentTime: 0,
         playbackRate: 1,
+        updatedBy: user.uid,
+        eventId: evtId,
+        syncEpochMs: nowEpoch,
         updatedByUid: user.uid,
         updatedByName: user.displayName,
         memberUids: [user.uid],
+        screenShareUid: '',
+        screenShareName: '',
+        screenShareSession: '',
       };
 
-      // Optimistically open theater immediately so UI is instant
       setRoomError(null);
       setRoom(payload);
       setActiveCode(code);
@@ -345,6 +808,12 @@ export function useFirestoreTheater(
   );
 
   const leaveRoom = useCallback(async () => {
+    if (localScreenStreamRef.current) {
+      await stopScreenShare();
+    } else {
+      cleanupBroadcasterPeers();
+    }
+    setRemoteScreenStream(null);
     setActiveCode(null);
     setRoom(null);
     setMessages([]);
@@ -352,7 +821,7 @@ export function useFirestoreTheater(
     url.searchParams.delete('room');
     window.history.replaceState({}, '', url.toString());
     await onUpdateUserRoomPresence('', '', '');
-  }, [onUpdateUserRoomPresence]);
+  }, [cleanupBroadcasterPeers, onUpdateUserRoomPresence, stopScreenShare]);
 
   const updateRoomFields = useCallback(
     async (patch: Partial<FirestoreTheaterRoom>) => {
@@ -360,12 +829,17 @@ export function useFirestoreTheater(
       const code = activeCode;
       if (!user || !code) return;
 
-      // Optimistic local state update
+      const evtId = generateEventId();
+      const nowEpoch = Date.now();
+
       setRoom((prev) =>
         prev
           ? {
               ...prev,
               ...patch,
+              updatedBy: user.uid,
+              eventId: evtId,
+              syncEpochMs: nowEpoch,
               updatedByUid: user.uid,
               updatedByName: user.displayName,
             }
@@ -375,6 +849,9 @@ export function useFirestoreTheater(
       try {
         await updateDoc(doc(db, 'rooms', code), {
           ...patch,
+          updatedBy: user.uid,
+          eventId: evtId,
+          syncEpochMs: nowEpoch,
           updatedByUid: user.uid,
           updatedByName: user.displayName,
           updatedAt: serverTimestamp(),
@@ -423,7 +900,22 @@ export function useFirestoreTheater(
     async (isPlaying: boolean, currentTime: number) => {
       await updateRoomFields({
         isPlaying,
-        currentTime: Math.max(0, currentTime),
+        currentTime: Math.max(0, Number.isFinite(currentTime) ? currentTime : 0),
+      });
+    },
+    [updateRoomFields]
+  );
+
+  const syncGoogleSearch = useCallback(
+    async (rawQuery: string) => {
+      const clean = rawQuery.trim().slice(0, 300);
+      const googleSearchUrl = buildGoogleSearchIguUrl(clean);
+      const title = (clean ? `Google: ${clean}` : 'Google Search').slice(0, 140);
+      await updateRoomFields({
+        activeTab: 'search',
+        searchQuery: clean,
+        googleSearchUrl,
+        title,
       });
     },
     [updateRoomFields]
@@ -431,7 +923,21 @@ export function useFirestoreTheater(
 
   const loadBrowserUrl = useCallback(
     async (rawInput: string, customTitle?: string) => {
-      const normalized = normalizeExternalUrl(rawInput);
+      const trimmed = rawInput.trim();
+      if (!trimmed) return;
+
+      const ytId = extractYouTubeId(trimmed);
+      if (ytId) {
+        await loadYouTubeLink(trimmed, customTitle);
+        return;
+      }
+
+      if (!looksLikeUrl(trimmed)) {
+        await syncGoogleSearch(trimmed);
+        return;
+      }
+
+      const normalized = normalizeExternalUrl(trimmed);
       const title = (customTitle || normalized.replace(/^https?:\/\/(www\.)?/, '')).slice(0, 140);
       await updateRoomFields({
         activeTab: 'browser',
@@ -441,7 +947,23 @@ export function useFirestoreTheater(
         currentTime: 0,
       });
     },
-    [updateRoomFields]
+    [loadYouTubeLink, syncGoogleSearch, updateRoomFields]
+  );
+
+  const loadAnyLinkTogether = useCallback(
+    async (rawInput: string, customTitle?: string): Promise<{ ok: boolean; error?: string }> => {
+      const trimmed = rawInput.trim();
+      if (!trimmed) {
+        return { ok: false, error: 'Paste a video link, website domain, or search phrase first.' };
+      }
+      const ytId = extractYouTubeId(trimmed);
+      if (ytId) {
+        return loadYouTubeLink(trimmed, customTitle);
+      }
+      await loadBrowserUrl(trimmed, customTitle);
+      return { ok: true };
+    },
+    [loadBrowserUrl, loadYouTubeLink]
   );
 
   const toggleControlMode = useCallback(async () => {
@@ -539,6 +1061,9 @@ export function useFirestoreTheater(
     pendingSearchQuery,
     setPendingSearchQuery,
     joinRequests,
+    localScreenStream,
+    remoteScreenStream,
+    screenShareError,
     openSoloTheater,
     createInviteRoom,
     joinRoomByCode,
@@ -547,9 +1072,13 @@ export function useFirestoreTheater(
     loadYouTubeLink,
     syncYouTubePlayback,
     loadBrowserUrl,
+    syncGoogleSearch,
+    loadAnyLinkTogether,
     toggleControlMode,
     sendRoomMessage,
     requestJoinFriendRoom,
     respondJoinRequest,
+    startScreenShare,
+    stopScreenShare,
   };
 }

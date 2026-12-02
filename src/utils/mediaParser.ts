@@ -39,13 +39,27 @@ export function extractYouTubeId(input: string): string | null {
   return null;
 }
 
-export function isDirectVideoUrl(urlStr: string): boolean {
+export function isHlsStreamUrl(urlStr: string): boolean {
+  const trimmed = urlStr.trim();
+  if (!trimmed) return false;
   try {
-    const url = new URL(urlStr);
+    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    return url.pathname.toLowerCase().endsWith('.m3u8');
+  } catch {
+    return /\.m3u8(\?.*)?$/i.test(trimmed);
+  }
+}
+
+export function isDirectVideoUrl(urlStr: string): boolean {
+  const trimmed = urlStr.trim();
+  if (!trimmed) return false;
+  try {
+    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
     const path = url.pathname.toLowerCase();
     return (
       path.endsWith('.mp4') ||
       path.endsWith('.webm') ||
+      path.endsWith('.m3u8') ||
       path.endsWith('.ogg') ||
       path.endsWith('.mov') ||
       path.endsWith('.m4v')
@@ -57,9 +71,37 @@ export function isDirectVideoUrl(urlStr: string): boolean {
 
 export function looksLikeUrl(input: string): boolean {
   const trimmed = input.trim();
-  if (/^https?:\/\//i.test(trimmed)) return true;
-  if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(\/.*)?$/.test(trimmed)) return true;
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      return Boolean(parsed.hostname && (parsed.hostname.includes('.') || parsed.hostname === 'localhost'));
+    } catch {
+      return false;
+    }
+  }
+  if (/^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+(:\d+)?(\/.*)?$/.test(trimmed)) {
+    try {
+      const parsed = new URL(`https://${trimmed}`);
+      return Boolean(parsed.hostname && parsed.hostname.includes('.'));
+    } catch {
+      return false;
+    }
+  }
   return false;
+}
+
+export function normalizeExternalUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'https://archive.org/details/feature_films';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+export function buildGoogleSearchIguUrl(rawQuery: string): string {
+  const q = rawQuery.trim();
+  if (!q) return 'https://www.google.com/webhp?igu=1';
+  return `https://www.google.com/search?igu=1&q=${encodeURIComponent(q)}`;
 }
 
 export function parseMediaUrl(rawUrl: string, customTitle?: string): ParsedMediaInput {

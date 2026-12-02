@@ -194,6 +194,14 @@
           "type": "string",
           "maxLength": 2000
         },
+        "searchQuery": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "googleSearchUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
         "title": {
           "type": "string",
           "maxLength": 140
@@ -205,6 +213,19 @@
           "type": "number"
         },
         "playbackRate": {
+          "type": "number"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "syncEpochMs": {
           "type": "number"
         },
         "updatedByUid": {
@@ -220,6 +241,18 @@
         },
         "memberUids": {
           "type": "array"
+        },
+        "screenShareUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "screenShareName": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "screenShareSession": {
+          "type": "string",
+          "maxLength": 64
         },
         "createdAt": {
           "type": "string",
@@ -250,6 +283,70 @@
         "memberUids",
         "createdAt",
         "updatedAt"
+      ]
+    },
+    "WebRTCSignal": {
+      "title": "WebRTCSignal",
+      "description": "Peer-to-peer WebRTC SDP offer/answer signaling session inside a theater room.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "roomCode": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "sharerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "viewerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sessionNonce": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "offerSdp": { "type": "string", "maxLength": 20000 },
+        "offerType": { "type": "string", "enum": ["offer"] },
+        "answerSdp": { "type": "string", "maxLength": 20000 },
+        "answerType": { "type": "string", "enum": ["", "answer"] },
+        "status": { "type": "string", "enum": ["offering", "answered", "ended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "roomCode",
+        "sharerUid",
+        "viewerUid",
+        "sessionNonce",
+        "offerSdp",
+        "offerType",
+        "answerSdp",
+        "answerType",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WebRTCIceCandidate": {
+      "title": "WebRTCIceCandidate",
+      "description": "ICE candidate exchanged between screen sharer and room viewer.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "roomCode": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "signalId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sharerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "viewerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["offer", "answer"] },
+        "candidate": { "type": "string", "maxLength": 2000 },
+        "sdpMid": { "type": "string", "maxLength": 128 },
+        "sdpMLineIndex": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "roomCode",
+        "signalId",
+        "sharerUid",
+        "viewerUid",
+        "senderUid",
+        "role",
+        "candidate",
+        "sdpMid",
+        "sdpMLineIndex",
+        "createdAt"
       ]
     },
     "TheaterMessage": {
@@ -465,6 +562,14 @@
     "/rooms/{roomCode}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/TheaterMessage" },
       "description": "Real-time theater chat messages."
+    },
+    "/rooms/{roomCode}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/WebRTCSignal" },
+      "description": "WebRTC SDP offer and answer signaling documents for live screen sharing."
+    },
+    "/rooms/{roomCode}/signals/{signalId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/WebRTCIceCandidate" },
+      "description": "WebRTC ICE candidates for screen sharing peer connections."
     },
     "/pongRooms/{matchCode}": {
       "schema": { "$ref": "#/entities/PongRoom" },

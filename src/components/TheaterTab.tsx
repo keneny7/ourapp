@@ -31,6 +31,11 @@ interface TheaterTabProps {
   onClearInitialSearch: () => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
+  localScreenStream: MediaStream | null;
+  remoteScreenStream: MediaStream | null;
+  screenShareError: string | null;
+  onStartScreenShare: () => Promise<void>;
+  onStopScreenShare: () => Promise<void>;
   onWatchSolo: (initialInput?: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
   onCreateRoom: (initialInput?: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
   onJoinCode: (code: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
@@ -39,6 +44,8 @@ interface TheaterTabProps {
   onLoadYouTubeLink: (rawInput: string, title?: string) => Promise<{ ok: boolean; error?: string }>;
   onSyncYouTubePlayback: (isPlaying: boolean, currentTime: number) => Promise<void>;
   onLoadBrowserUrl: (rawInput: string, title?: string) => Promise<void>;
+  onSyncGoogleSearch: (query: string) => Promise<void>;
+  onLoadAnyLinkTogether: (rawInput: string, title?: string) => Promise<{ ok: boolean; error?: string }>;
   onToggleControlMode: () => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
   onTogglePrivacy: (next: RoomPrivacy) => void;
@@ -53,6 +60,11 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
   onClearInitialSearch,
   isFullscreen,
   onToggleFullscreen,
+  localScreenStream,
+  remoteScreenStream,
+  screenShareError,
+  onStartScreenShare,
+  onStopScreenShare,
   onWatchSolo,
   onCreateRoom,
   onJoinCode,
@@ -61,6 +73,8 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
   onLoadYouTubeLink,
   onSyncYouTubePlayback,
   onLoadBrowserUrl,
+  onSyncGoogleSearch,
+  onLoadAnyLinkTogether,
   onToggleControlMode,
   onSendMessage,
   onTogglePrivacy,
@@ -308,7 +322,7 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
         </div>
       </div>
 
-      {/* 3-Tab Real-Time Synced Theater + Live Chat */}
+      {/* 3-Tab Real-Time Synced Theater + Live Screen Share + Live Chat */}
       <SyncedTheaterStage
         room={room}
         messages={messages}
@@ -317,10 +331,17 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
         onClearInitialSearch={onClearInitialSearch}
         isFullscreen={isFullscreen}
         onToggleFullscreen={onToggleFullscreen}
+        localScreenStream={localScreenStream}
+        remoteScreenStream={remoteScreenStream}
+        screenShareError={screenShareError}
+        onStartScreenShare={onStartScreenShare}
+        onStopScreenShare={onStopScreenShare}
         onSwitchTab={onSwitchTab}
         onLoadYouTubeLink={onLoadYouTubeLink}
         onSyncYouTubePlayback={onSyncYouTubePlayback}
         onLoadBrowserUrl={onLoadBrowserUrl}
+        onSyncGoogleSearch={onSyncGoogleSearch}
+        onLoadAnyLinkTogether={onLoadAnyLinkTogether}
         onToggleControlMode={onToggleControlMode}
         onSendMessage={onSendMessage}
       />
