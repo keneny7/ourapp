@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Public Tmovies user profile without PII for @username lookup, avatar display, room privacy, and Ping-Pong stats.",
+      "description": "Public Tmovies user profile without PII for @username lookup, avatar display, real-time online presence, room privacy, and Ping-Pong stats.",
       "type": "object",
       "properties": {
         "uid": {
@@ -41,6 +41,25 @@
         },
         "pingPongLosses": {
           "type": "number"
+        },
+        "isOnline": {
+          "type": "boolean"
+        },
+        "lastSeen": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "currentRoomCode": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "watchingTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "watchingSource": {
+          "type": "string",
+          "maxLength": 24
         },
         "createdAt": {
           "type": "string",
@@ -126,6 +145,257 @@
       },
       "required": ["uid1", "uid2", "requesterUid", "status", "createdAt", "updatedAt"]
     },
+    "TheaterRoom": {
+      "title": "TheaterRoom",
+      "description": "Synchronized watch theater room keyed by 6-character invite code.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "isSolo": {
+          "type": "boolean"
+        },
+        "controlMode": {
+          "type": "string",
+          "enum": ["shared", "host"]
+        },
+        "activeTab": {
+          "type": "string",
+          "enum": ["youtube", "browser", "search"]
+        },
+        "youtubeUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "youtubeEmbedUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "videoId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "browserUrl": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "isPlaying": {
+          "type": "boolean"
+        },
+        "currentTime": {
+          "type": "number"
+        },
+        "playbackRate": {
+          "type": "number"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "memberUids": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "hostUid",
+        "hostName",
+        "isSolo",
+        "controlMode",
+        "activeTab",
+        "youtubeUrl",
+        "youtubeEmbedUrl",
+        "videoId",
+        "browserUrl",
+        "title",
+        "isPlaying",
+        "currentTime",
+        "playbackRate",
+        "updatedByUid",
+        "updatedByName",
+        "memberUids",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TheaterMessage": {
+      "title": "TheaterMessage",
+      "description": "Live chat message inside a synchronized theater room.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "senderColor": {
+          "type": "string",
+          "maxLength": 9
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["chat", "system"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "roomCode", "senderUid", "senderName", "senderColor", "text", "kind", "createdAt"]
+    },
+    "PongRoom": {
+      "title": "PongRoom",
+      "description": "Real-time 1v1 Ping-Pong match room synced via Firestore onSnapshot.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "guestUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "finished"]
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["obsidian", "emerald", "gold", "cyber"]
+        },
+        "p1Y": { "type": "number" },
+        "p2Y": { "type": "number" },
+        "ballX": { "type": "number" },
+        "ballY": { "type": "number" },
+        "ballVX": { "type": "number" },
+        "ballVY": { "type": "number" },
+        "p1Score": { "type": "number" },
+        "p2Score": { "type": "number" },
+        "targetScore": { "type": "number" },
+        "winnerUid": { "type": "string", "maxLength": 128 },
+        "rematchVotes": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "code",
+        "hostUid",
+        "guestUid",
+        "status",
+        "theme",
+        "p1Y",
+        "p2Y",
+        "ballX",
+        "ballY",
+        "ballVX",
+        "ballVY",
+        "p1Score",
+        "p2Score",
+        "targetScore",
+        "winnerUid",
+        "rematchVotes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PongChallenge": {
+      "title": "PongChallenge",
+      "description": "Real-time 1v1 Ping-Pong friend challenge notification.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "fromName": { "type": "string", "maxLength": 40 },
+        "fromUsername": { "type": "string", "maxLength": 20 },
+        "fromPhotoUrl": { "type": "string", "maxLength": 250000 },
+        "fromColor": { "type": "string", "maxLength": 9 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "matchCode": { "type": "string", "maxLength": 16 },
+        "theme": { "type": "string", "enum": ["obsidian", "emerald", "gold", "cyber"] },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "fromUsername", "fromPhotoUrl", "fromColor", "toUid", "matchCode", "theme", "status", "createdAt", "updatedAt"]
+    },
+    "RoomJoinRequest": {
+      "title": "RoomJoinRequest",
+      "description": "Permission-based Ask-to-Join request for a friend's theater room.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string", "maxLength": 128 },
+        "fromName": { "type": "string", "maxLength": 40 },
+        "fromUsername": { "type": "string", "maxLength": 20 },
+        "fromPhotoUrl": { "type": "string", "maxLength": 250000 },
+        "fromColor": { "type": "string", "maxLength": 9 },
+        "toUid": { "type": "string", "maxLength": 128 },
+        "roomCode": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["pending", "approved", "declined"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "fromName", "fromUsername", "fromPhotoUrl", "fromColor", "toUid", "roomCode", "status", "createdAt", "updatedAt"]
+    },
     "PingPongMatch": {
       "title": "PingPongMatch",
       "description": "Completed 1v1 Ping-Pong match record.",
@@ -178,7 +448,7 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Public user profiles for display names, handles, avatars, room privacy, and Ping-Pong stats."
+      "description": "Public user profiles for display names, handles, avatars, real-time online presence, room privacy, and Ping-Pong stats."
     },
     "/usernames/{username}": {
       "schema": { "$ref": "#/entities/UsernameClaim" },
@@ -187,6 +457,26 @@
     "/friendships/{pairId}": {
       "schema": { "$ref": "#/entities/Friendship" },
       "description": "Friend requests and permanent accepted friendships."
+    },
+    "/rooms/{roomCode}": {
+      "schema": { "$ref": "#/entities/TheaterRoom" },
+      "description": "Real-time synchronized watch theater rooms keyed by invite code."
+    },
+    "/rooms/{roomCode}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/TheaterMessage" },
+      "description": "Real-time theater chat messages."
+    },
+    "/pongRooms/{matchCode}": {
+      "schema": { "$ref": "#/entities/PongRoom" },
+      "description": "Real-time 1v1 Ping-Pong match rooms keyed by 6-character code."
+    },
+    "/pongChallenges/{challengeId}": {
+      "schema": { "$ref": "#/entities/PongChallenge" },
+      "description": "Friend 1v1 Ping-Pong challenge invites."
+    },
+    "/joinRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/RoomJoinRequest" },
+      "description": "Permission-based Ask-to-Join requests for friends' theater rooms."
     },
     "/pingPongMatches/{matchId}": {
       "schema": { "$ref": "#/entities/PingPongMatch" },

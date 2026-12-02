@@ -297,10 +297,10 @@ function extractYouTubeResultsFromHtml(html: string): YouTubeSearchResult[] {
 function resetBall(match: ActivePongMatch, serveTo: 1 | 2) {
   match.ballX = 0.5;
   match.ballY = 0.5;
-  const angle = (Math.random() * 0.7 - 0.35);
+  const angle = Math.random() * 0.7 - 0.35;
   const speed = 0.0115;
-  match.ballVX = Math.sin(angle) * speed;
-  match.ballVY = (serveTo === 1 ? 1 : -1) * Math.cos(angle) * speed;
+  match.ballVX = (serveTo === 1 ? -1 : 1) * Math.cos(angle) * speed;
+  match.ballVY = Math.sin(angle) * speed;
 }
 
 function serializePongMatch(match: ActivePongMatch): PongMatchState {
@@ -310,8 +310,8 @@ function serializePongMatch(match: ActivePongMatch): PongMatchState {
     status: match.status,
     player1: match.player1,
     player2: match.player2,
-    p1X: match.p1X,
-    p2X: match.p2X,
+    p1Y: match.p1Y,
+    p2Y: match.p2Y,
     ballX: match.ballX,
     ballY: match.ballY,
     ballVX: match.ballVX,
@@ -366,9 +366,9 @@ async function startServer() {
   function startPongPhysicsLoop(match: ActivePongMatch) {
     if (match.timer) clearInterval(match.timer);
 
-    const PADDLE_HALF_W = 0.125;
-    const P1_Y = 0.935;
-    const P2_Y = 0.065;
+    const PADDLE_HALF_H = 0.125;
+    const P1_X = 0.065;
+    const P2_X = 0.935;
     const BALL_RADIUS = 0.018;
 
     match.timer = setInterval(() => {
@@ -378,19 +378,19 @@ async function startServer() {
 
       // Adaptive practice bot movement
       if (match.player2.isBot) {
-        const diff = match.ballX - match.p2X;
+        const diff = match.ballY - match.p2Y;
         const maxStep = 0.0135;
-        match.p2X += Math.max(-maxStep, Math.min(maxStep, diff * 0.18));
-        match.p2X = Math.max(PADDLE_HALF_W, Math.min(1 - PADDLE_HALF_W, match.p2X));
+        match.p2Y += Math.max(-maxStep, Math.min(maxStep, diff * 0.18));
+        match.p2Y = Math.max(PADDLE_HALF_H, Math.min(1 - PADDLE_HALF_H, match.p2Y));
       }
 
       match.ballX += match.ballVX;
       match.ballY += match.ballVY;
 
-      // Left / right wall bounce
-      if (match.ballX - BALL_RADIUS <= 0) {
-        match.ballX = BALL_RADIUS;
-        match.ballVX = Math.abs(match.ballVX);
+      // Top / bottom wall bounce
+      if (match.ballY - BALL_RADIUS <= 0) {
+        match.ballY = BALL_RADIUS;
+        match.ballVY = Math.abs(match.ballVY);
         match.hitEvent = {
           id: `hit_${Date.now()}_${Math.random()}`,
           x: match.ballX,
@@ -398,9 +398,9 @@ async function startServer() {
           kind: 'wall',
           color: '#38BDF8',
         };
-      } else if (match.ballX + BALL_RADIUS >= 1) {
-        match.ballX = 1 - BALL_RADIUS;
-        match.ballVX = -Math.abs(match.ballVX);
+      } else if (match.ballY + BALL_RADIUS >= 1) {
+        match.ballY = 1 - BALL_RADIUS;
+        match.ballVY = -Math.abs(match.ballVY);
         match.hitEvent = {
           id: `hit_${Date.now()}_${Math.random()}`,
           x: match.ballX,
@@ -410,59 +410,59 @@ async function startServer() {
         };
       }
 
-      // Bottom paddle (Player 1) collision
+      // Left paddle (Player 1) collision
       if (
-        match.ballVY > 0 &&
-        match.ballY + BALL_RADIUS >= P1_Y - 0.014 &&
-        match.ballY <= P1_Y + 0.024 &&
-        Math.abs(match.ballX - match.p1X) <= PADDLE_HALF_W + BALL_RADIUS
+        match.ballVX < 0 &&
+        match.ballX - BALL_RADIUS <= P1_X + 0.014 &&
+        match.ballX >= P1_X - 0.024 &&
+        Math.abs(match.ballY - match.p1Y) <= PADDLE_HALF_H + BALL_RADIUS
       ) {
-        const offset = (match.ballX - match.p1X) / PADDLE_HALF_W;
+        const offset = (match.ballY - match.p1Y) / PADDLE_HALF_H;
         const clampedOffset = Math.max(-1, Math.min(1, offset));
         const speed = Math.min(0.022, Math.hypot(match.ballVX, match.ballVY) * 1.045);
         const angle = clampedOffset * 0.85;
-        match.ballVX = Math.sin(angle) * speed;
-        match.ballVY = -Math.cos(angle) * speed;
-        match.ballY = P1_Y - 0.014 - BALL_RADIUS;
+        match.ballVX = Math.cos(angle) * speed;
+        match.ballVY = Math.sin(angle) * speed;
+        match.ballX = P1_X + 0.014 + BALL_RADIUS;
         match.hitEvent = {
           id: `hit_${Date.now()}_${Math.random()}`,
-          x: match.ballX,
-          y: P1_Y,
+          x: P1_X,
+          y: match.ballY,
           kind: 'paddle',
           color: '#E11D48',
         };
       }
 
-      // Top paddle (Player 2) collision
+      // Right paddle (Player 2) collision
       if (
-        match.ballVY < 0 &&
-        match.ballY - BALL_RADIUS <= P2_Y + 0.014 &&
-        match.ballY >= P2_Y - 0.024 &&
-        Math.abs(match.ballX - match.p2X) <= PADDLE_HALF_W + BALL_RADIUS
+        match.ballVX > 0 &&
+        match.ballX + BALL_RADIUS >= P2_X - 0.014 &&
+        match.ballX <= P2_X + 0.024 &&
+        Math.abs(match.ballY - match.p2Y) <= PADDLE_HALF_H + BALL_RADIUS
       ) {
-        const offset = (match.ballX - match.p2X) / PADDLE_HALF_W;
+        const offset = (match.ballY - match.p2Y) / PADDLE_HALF_H;
         const clampedOffset = Math.max(-1, Math.min(1, offset));
         const speed = Math.min(0.022, Math.hypot(match.ballVX, match.ballVY) * 1.045);
         const angle = clampedOffset * 0.85;
-        match.ballVX = Math.sin(angle) * speed;
-        match.ballVY = Math.cos(angle) * speed;
-        match.ballY = P2_Y + 0.014 + BALL_RADIUS;
+        match.ballVX = -Math.cos(angle) * speed;
+        match.ballVY = Math.sin(angle) * speed;
+        match.ballX = P2_X - 0.014 - BALL_RADIUS;
         match.hitEvent = {
           id: `hit_${Date.now()}_${Math.random()}`,
-          x: match.ballX,
-          y: P2_Y,
+          x: P2_X,
+          y: match.ballY,
           kind: 'paddle',
           color: '#06B6D4',
         };
       }
 
       // Scoring
-      if (match.ballY < -0.02) {
+      if (match.ballX > 1.02) {
         match.p1Score += 1;
         match.hitEvent = {
           id: `hit_${Date.now()}_${Math.random()}`,
-          x: match.ballX,
-          y: 0.03,
+          x: 0.97,
+          y: match.ballY,
           kind: 'score',
           color: '#E11D48',
         };
@@ -477,12 +477,12 @@ async function startServer() {
           match.lastServeTo = 2;
           resetBall(match, 2);
         }
-      } else if (match.ballY > 1.02) {
+      } else if (match.ballX < -0.02) {
         match.p2Score += 1;
         match.hitEvent = {
           id: `hit_${Date.now()}_${Math.random()}`,
-          x: match.ballX,
-          y: 0.97,
+          x: 0.03,
+          y: match.ballY,
           kind: 'score',
           color: '#06B6D4',
         };
@@ -1969,12 +1969,12 @@ ${bridge}
           status: 'playing',
           player1,
           player2,
-          p1X: 0.5,
-          p2X: 0.5,
+          p1Y: 0.5,
+          p2Y: 0.5,
           ballX: 0.5,
           ballY: 0.5,
-          ballVX: 0.004,
-          ballVY: 0.011,
+          ballVX: 0.011,
+          ballVY: 0.004,
           p1Score: 0,
           p2Score: 0,
           targetScore: 7,
@@ -2026,12 +2026,12 @@ ${bridge}
           losses: 0,
           isBot: true,
         },
-        p1X: 0.5,
-        p2X: 0.5,
+        p1Y: 0.5,
+        p2Y: 0.5,
         ballX: 0.5,
         ballY: 0.5,
-        ballVX: 0.004,
-        ballVY: 0.011,
+        ballVX: 0.011,
+        ballVY: 0.004,
         p1Score: 0,
         p2Score: 0,
         targetScore: 7,
@@ -2047,17 +2047,16 @@ ${bridge}
       startPongPhysicsLoop(match);
     });
 
-    socket.on('pong:paddle_move', (payload: { matchId: string; x: number }) => {
+    socket.on('pong:paddle_move', (payload: { matchId: string; x?: number; y?: number }) => {
       const uid = socketToUid.get(socket.id);
       if (!uid) return;
       const match = pongMatches.get(payload?.matchId);
       if (!match) return;
-      const clamped = Math.max(0.125, Math.min(0.875, Number(payload.x ?? 0.5)));
+      const clamped = Math.max(0.125, Math.min(0.875, Number(payload.y ?? payload.x ?? 0.5)));
       if (match.player1.uid === uid) {
-        match.p1X = clamped;
+        match.p1Y = clamped;
       } else if (match.player2.uid === uid) {
-        // Player 2 sees table flipped horizontally+vertically, so mirror X
-        match.p2X = 1 - clamped;
+        match.p2Y = clamped;
       }
     });
 

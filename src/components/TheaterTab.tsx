@@ -1,130 +1,135 @@
 import React, { useState } from 'react';
-import { Clapperboard, Link2, Loader2, Lock, LogOut, Play, Share2, Unlock, Users } from 'lucide-react';
+import {
+  Check,
+  Clapperboard,
+  Copy,
+  KeyRound,
+  Link2,
+  Lock,
+  LogOut,
+  Play,
+  Share2,
+  Unlock,
+  Users,
+} from 'lucide-react';
 import type {
-  BrowserClickPayload,
-  BrowserScrollPayload,
-  ControlMode,
-  FloatingReaction,
-  MediaSourceType,
-  RemoteCommandAction,
-  RemoteCommandPayload,
-  RoomState,
-  UserAgentMode,
-} from '../types/watchparty';
-import type { RoomPrivacy, UserProfile } from '../types/tmovies';
+  FirestoreTheaterMessage,
+  FirestoreTheaterRoom,
+  RoomPrivacy,
+  TheaterSyncTab,
+  UserProfile,
+} from '../types/tmovies';
+import { extractFirestoreErrorMessage } from '../hooks/useTmoviesAuthAndFriends';
 import { InviteModal } from './InviteModal';
-import { LiveChatPanel } from './LiveChatPanel';
-import { MediaSourceSheet } from './MediaSourceSheet';
-import { TheaterPlayer } from './TheaterPlayer';
+import { SyncedTheaterStage } from './SyncedTheaterStage';
 
 interface TheaterTabProps {
   profile: UserProfile;
-  connected: boolean;
-  latencyMs: number;
-  mySocketId: string;
-  room: RoomState | null;
-  reactions: FloatingReaction[];
-  syncNotice: string | null;
-  localScreenStream: MediaStream | null;
-  remoteScreenStream: MediaStream | null;
-  latestBrowserScroll: BrowserScrollPayload | null;
-  latestBrowserClick: BrowserClickPayload | null;
-  latestRemoteCommand: RemoteCommandPayload | null;
+  room: FirestoreTheaterRoom | null;
+  messages: FirestoreTheaterMessage[];
+  initialSearchQuery: string;
+  onClearInitialSearch: () => void;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
-  onCreateRoom: (initialMediaInput?: string) => Promise<{ ok: boolean; error?: string }>;
-  onJoinCode: (code: string) => Promise<{ ok: boolean; error?: string }>;
-  onLeaveRoom: () => void;
-  onSyncPlayback: (isPlaying: boolean, currentTime: number, playbackRate?: number) => void;
-  onSyncSeek: (currentTime: number) => void;
-  onSyncVolume: (volume: number, muted: boolean) => void;
-  onChangeMedia: (payload: {
-    sourceType: MediaSourceType;
-    url: string;
-    videoId?: string;
-    title: string;
-  }) => void;
-  onSetControlMode: (mode: ControlMode) => void;
-  onNavigateBrowser: (url: string, title?: string, userAgentMode?: UserAgentMode) => void;
-  onBrowserBack: () => void;
-  onBrowserForward: () => void;
-  onToggleBrowserUA: (mode: UserAgentMode) => void;
-  onSyncBrowserScroll: (scrollX: number, scrollY: number, scrollPercentY: number) => void;
-  onSyncBrowserClick: (selector: string, xPercent: number, yPercent: number, label?: string) => void;
-  onReportPopupBlocked: () => void;
-  onSendRemoteCommand: (action: RemoteCommandAction, value?: number) => void;
-  onForceResync: () => void;
-  onStartScreenShare: () => Promise<{ ok: boolean; error?: string }>;
-  onStopScreenShare: () => void;
-  onSendMessage: (text: string) => void;
-  onSendReaction: (emoji: string) => void;
+  onWatchSolo: (initialInput?: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  onCreateRoom: (initialInput?: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  onJoinCode: (code: string) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  onLeaveRoom: () => Promise<void>;
+  onSwitchTab: (tab: TheaterSyncTab) => Promise<void>;
+  onLoadYouTubeLink: (rawInput: string, title?: string) => Promise<{ ok: boolean; error?: string }>;
+  onSyncYouTubePlayback: (isPlaying: boolean, currentTime: number) => Promise<void>;
+  onLoadBrowserUrl: (rawInput: string, title?: string) => Promise<void>;
+  onToggleControlMode: () => Promise<void>;
+  onSendMessage: (text: string) => Promise<void>;
   onTogglePrivacy: (next: RoomPrivacy) => void;
   onGoToFriends: () => void;
 }
 
 export const TheaterTab: React.FC<TheaterTabProps> = ({
   profile,
-  connected,
-  latencyMs,
-  mySocketId,
   room,
-  reactions,
-  syncNotice,
-  localScreenStream,
-  remoteScreenStream,
-  latestBrowserScroll,
-  latestBrowserClick,
-  latestRemoteCommand,
+  messages,
+  initialSearchQuery,
+  onClearInitialSearch,
   isFullscreen,
   onToggleFullscreen,
+  onWatchSolo,
   onCreateRoom,
   onJoinCode,
   onLeaveRoom,
-  onSyncPlayback,
-  onSyncSeek,
-  onSyncVolume,
-  onChangeMedia,
-  onSetControlMode,
-  onNavigateBrowser,
-  onBrowserBack,
-  onBrowserForward,
-  onToggleBrowserUA,
-  onSyncBrowserScroll,
-  onSyncBrowserClick,
-  onReportPopupBlocked,
-  onSendRemoteCommand,
-  onForceResync,
-  onStartScreenShare,
-  onStopScreenShare,
+  onSwitchTab,
+  onLoadYouTubeLink,
+  onSyncYouTubePlayback,
+  onLoadBrowserUrl,
+  onToggleControlMode,
   onSendMessage,
-  onSendReaction,
   onTogglePrivacy,
   onGoToFriends,
 }) => {
   const [showInviteModal, setShowInviteModal] = useState(false);
-  const [showSourcesModal, setShowSourcesModal] = useState(false);
-  const [soloMediaInput, setSoloMediaInput] = useState('');
-  const [startingSolo, setStartingSolo] = useState(false);
-  const [soloError, setSoloError] = useState<string | null>(null);
+  const [mediaInput, setMediaInput] = useState('');
+  const [actionError, setActionError] = useState<string | null>(null);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState(false);
 
-  const handleOpenSoloTheater = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (startingSolo) return;
-    setSoloError(null);
-    setStartingSolo(true);
+  const handleWatchSoloClick = async () => {
+    setActionError(null);
     try {
-      const res = await onCreateRoom(soloMediaInput);
+      const res = await onWatchSolo(mediaInput);
       if (!res.ok) {
-        setSoloError(res.error || 'Could not open theater room.');
+        setActionError(res.error || 'Could not open solo theater.');
       } else {
-        setSoloMediaInput('');
+        setMediaInput('');
       }
     } catch (err) {
-      setSoloError(err instanceof Error ? err.message : 'Could not open theater room.');
-    } finally {
-      setStartingSolo(false);
+      setActionError(extractFirestoreErrorMessage(err));
+    }
+  };
+
+  const handleCreateRoomClick = async () => {
+    setActionError(null);
+    try {
+      const res = await onCreateRoom(mediaInput);
+      if (!res.ok) {
+        setActionError(res.error || 'Could not create room.');
+      } else {
+        setMediaInput('');
+      }
+    } catch (err) {
+      setActionError(extractFirestoreErrorMessage(err));
+    }
+  };
+
+  const handleJoinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setJoinError(null);
+    if (!joinCodeInput.trim()) {
+      setJoinError('Enter a 6-character room code.');
+      return;
+    }
+    try {
+      const res = await onJoinCode(joinCodeInput);
+      if (!res.ok) {
+        setJoinError(res.error || 'Room not found.');
+      } else {
+        setJoinCodeInput('');
+      }
+    } catch (err) {
+      setJoinError(extractFirestoreErrorMessage(err));
+    }
+  };
+
+  const handleCopyCode = async () => {
+    if (!room) return;
+    try {
+      await navigator.clipboard.writeText(room.code);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2200);
+    } catch {
+      // Fallback if clipboard API restricted
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 2200);
     }
   };
 
@@ -149,16 +154,16 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
                 Open your screening room
               </h1>
               <p className="text-xs text-zinc-300">
-                Watch solo right away with any YouTube link, movie stream, or Google Browser — friends can still join later anytime.
+                Watch solo instantly with YouTube, streams, or web links — or create a 6-character room code to invite friends in real time.
               </p>
             </div>
           </div>
 
           <div className="md:col-span-6 p-6 space-y-4 flex flex-col justify-center">
-            <form onSubmit={handleOpenSoloTheater} className="space-y-3">
+            <div className="space-y-3">
               <div>
                 <label
-                  htmlFor="solo-media-input"
+                  htmlFor="theater-quick-link"
                   className="block text-xs font-medium text-zinc-300 mb-1.5"
                 >
                   Paste YouTube URL or Web Stream Link (optional)
@@ -166,83 +171,68 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
                 <div className="relative">
                   <Link2 className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
                   <input
-                    id="solo-media-input"
+                    id="theater-quick-link"
                     type="text"
-                    value={soloMediaInput}
-                    onChange={(e) => setSoloMediaInput(e.target.value)}
-                    placeholder="https://youtube.com/watch?v=... or .mp4 / website"
+                    value={mediaInput}
+                    onChange={(e) => setMediaInput(e.target.value)}
+                    placeholder="https://youtube.com/watch?v=... or any link"
                     className="w-full min-h-[46px] pl-10 pr-4 rounded-xl bg-[#09090B] border border-white/[0.1] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E11D48]"
                   />
                 </div>
               </div>
 
-              <button
-                type="submit"
-                disabled={!connected || startingSolo}
-                className="w-full min-h-[50px] px-5 rounded-xl bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                {startingSolo ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleWatchSoloClick()}
+                  className="w-full min-h-[50px] px-4 rounded-xl bg-[#E11D48] hover:bg-[#BE123C] text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
                   <Play className="w-4 h-4 fill-current" />
-                )}
-                <span>
-                  {startingSolo
-                    ? 'Opening Theater...'
-                    : soloMediaInput.trim()
-                      ? 'Watch Solo · Open Link'
-                      : 'Watch Solo / Open Theater'}
-                </span>
-              </button>
+                  <span>Watch Solo</span>
+                </button>
 
-              <p className="text-[11px] text-zinc-400">
-                No friends required to start watching. Share your room code later if you want others to join.
-              </p>
+                <button
+                  type="button"
+                  onClick={() => void handleCreateRoomClick()}
+                  className="w-full min-h-[50px] px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-display font-bold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  <span>Create Room</span>
+                </button>
+              </div>
 
-              {!connected && (
-                <p className="text-xs text-amber-300">Connecting to theater server...</p>
-              )}
-              {soloError && <p className="text-xs text-rose-400">{soloError}</p>}
-            </form>
-
-            <button
-              type="button"
-              onClick={onGoToFriends}
-              className="w-full min-h-[46px] px-5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              <Users className="w-4 h-4 text-cyan-400" />
-              <span>See Friends Watching Live</span>
-            </button>
+              {actionError && <p className="text-xs text-rose-400">{actionError}</p>}
+            </div>
 
             <div className="pt-2 border-t border-white/[0.07] space-y-2.5">
-              <p className="text-xs text-zinc-400">Or join via 6-character room code</p>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  setJoinError(null);
-                  const res = await onJoinCode(joinCodeInput);
-                  if (!res.ok) setJoinError(res.error || 'Room not found.');
-                }}
-                className="flex gap-2"
-              >
+              <p className="text-xs font-medium text-zinc-300">Join by Code</p>
+              <form onSubmit={handleJoinSubmit} className="flex gap-2">
                 <input
                   type="text"
-                  maxLength={6}
+                  maxLength={10}
                   value={joinCodeInput}
                   onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
-                  placeholder="K7X9M2"
-                  className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-white/[0.1] font-mono text-sm tracking-[0.2em] uppercase text-white focus:outline-none focus:border-[#E11D48]"
+                  placeholder="TM4829"
+                  className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-white/[0.1] font-mono text-sm tracking-[0.18em] uppercase text-white focus:outline-none focus:border-[#E11D48]"
                 />
                 <button
                   type="submit"
-                  disabled={joinCodeInput.trim().length < 4}
-                  className="min-h-[44px] px-4 rounded-xl bg-white/[0.1] hover:bg-white/[0.16] disabled:opacity-40 text-xs font-semibold text-white cursor-pointer"
+                  className="min-h-[44px] px-4 rounded-xl bg-white/[0.12] hover:bg-white/[0.18] text-xs font-semibold text-white cursor-pointer"
                 >
-                  Join
+                  Join Room
                 </button>
               </form>
               {joinError && <p className="text-xs text-rose-400">{joinError}</p>}
             </div>
+
+            <button
+              type="button"
+              onClick={onGoToFriends}
+              className="w-full min-h-[44px] px-5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <Users className="w-4 h-4 text-cyan-400" />
+              <span>See Friends Watching Live</span>
+            </button>
           </div>
         </div>
       </div>
@@ -251,14 +241,14 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden pb-16 lg:pb-0">
-      {/* Theater Subheader */}
-      <div className="h-12 px-3 sm:px-6 border-b border-white/[0.07] bg-[#0C0C10] flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Theater Subheader with Room Code & Copy Code button */}
+      <div className="h-12 px-3 sm:px-6 border-b border-white/[0.07] bg-[#0C0C10] flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
           <Clapperboard className="w-4 h-4 text-[#E11D48] shrink-0" />
-          <p className="text-xs font-medium text-zinc-200 truncate">{room.media.title}</p>
+          <p className="text-xs font-medium text-zinc-200 truncate">{room.title}</p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           <button
             type="button"
             onClick={() =>
@@ -274,28 +264,42 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
             {profile.roomPrivacy === 'ask' ? (
               <>
                 <Lock className="w-3 h-3 text-[#FB7185]" />
-                <span className="hidden sm:inline">Ask to Join</span>
+                <span className="hidden md:inline">Ask to Join</span>
               </>
             ) : (
               <>
                 <Unlock className="w-3 h-3" />
-                <span className="hidden sm:inline">Open to Friends</span>
+                <span className="hidden md:inline">Open to Friends</span>
               </>
             )}
           </button>
 
+          <div className="flex items-center rounded-lg bg-[#16161F] border border-white/[0.1] overflow-hidden">
+            <span className="px-2.5 text-[11px] font-mono font-bold tracking-wider text-white">
+              {room.code}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCopyCode()}
+              className="min-h-[34px] px-2.5 bg-[#E11D48] hover:bg-[#BE123C] text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              {copiedCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedCode ? 'Copied!' : 'Copy Code'}</span>
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => setShowInviteModal(true)}
-            className="min-h-[34px] px-3 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] text-white text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            aria-label="Share invite link"
+            className="min-h-[34px] min-w-[34px] rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 flex items-center justify-center cursor-pointer"
           >
-            <Share2 className="w-3 h-3" />
-            <span className="font-mono tracking-wider">{room.code}</span>
+            <Share2 className="w-3.5 h-3.5" />
           </button>
 
           <button
             type="button"
-            onClick={onLeaveRoom}
+            onClick={() => void onLeaveRoom()}
             aria-label="Leave theater"
             className="min-h-[34px] min-w-[34px] rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center cursor-pointer"
           >
@@ -304,75 +308,28 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
         </div>
       </div>
 
-      {/* Portrait Video-Top / Chat-Bottom & Desktop Split */}
-      <div className="flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[1fr_360px]">
-        <section className="shrink-0 lg:flex lg:flex-col lg:justify-center bg-black lg:border-r lg:border-white/[0.07] overflow-hidden">
-          <TheaterPlayer
-            media={room.media}
-            hostId={room.hostId}
-            controlMode={room.controlMode}
-            latencyMs={latencyMs}
-            participants={room.participants}
-            messages={room.messages}
-            reactions={reactions}
-            mySocketId={mySocketId}
-            syncNotice={syncNotice}
-            localScreenStream={localScreenStream}
-            remoteScreenStream={remoteScreenStream}
-            latestBrowserScroll={latestBrowserScroll}
-            latestBrowserClick={latestBrowserClick}
-            latestRemoteCommand={latestRemoteCommand}
-            isFullscreen={isFullscreen}
-            onToggleFullscreen={onToggleFullscreen}
-            onOpenSources={() => setShowSourcesModal(true)}
-            onSyncPlayback={onSyncPlayback}
-            onSyncSeek={onSyncSeek}
-            onSyncVolume={onSyncVolume}
-            onChangeMedia={onChangeMedia}
-            onSetControlMode={onSetControlMode}
-            onNavigateBrowser={onNavigateBrowser}
-            onBrowserBack={onBrowserBack}
-            onBrowserForward={onBrowserForward}
-            onToggleBrowserUA={onToggleBrowserUA}
-            onSyncBrowserScroll={onSyncBrowserScroll}
-            onSyncBrowserClick={onSyncBrowserClick}
-            onReportPopupBlocked={onReportPopupBlocked}
-            onSendRemoteCommand={onSendRemoteCommand}
-            onForceResync={onForceResync}
-            onStartScreenShare={onStartScreenShare}
-            onStopScreenShare={onStopScreenShare}
-            onSendMessage={onSendMessage}
-            onSendReaction={onSendReaction}
-          />
-        </section>
-
-        <section className="flex-1 min-h-0 flex flex-col">
-          <LiveChatPanel
-            participants={room.participants}
-            messages={room.messages}
-            mySocketId={mySocketId}
-            onSendMessage={onSendMessage}
-            onSendReaction={onSendReaction}
-          />
-        </section>
-      </div>
+      {/* 3-Tab Real-Time Synced Theater + Live Chat */}
+      <SyncedTheaterStage
+        room={room}
+        messages={messages}
+        myUid={profile.uid}
+        initialSearchQuery={initialSearchQuery}
+        onClearInitialSearch={onClearInitialSearch}
+        isFullscreen={isFullscreen}
+        onToggleFullscreen={onToggleFullscreen}
+        onSwitchTab={onSwitchTab}
+        onLoadYouTubeLink={onLoadYouTubeLink}
+        onSyncYouTubePlayback={onSyncYouTubePlayback}
+        onLoadBrowserUrl={onLoadBrowserUrl}
+        onToggleControlMode={onToggleControlMode}
+        onSendMessage={onSendMessage}
+      />
 
       {showInviteModal && (
         <InviteModal
           roomCode={room.code}
-          mediaTitle={room.media.title}
+          mediaTitle={room.title}
           onClose={() => setShowInviteModal(false)}
-        />
-      )}
-
-      {showSourcesModal && (
-        <MediaSourceSheet
-          currentUrl={room.media.url}
-          isSharingScreen={room.media.screenShareHostId === mySocketId}
-          onSelectMedia={onChangeMedia}
-          onStartScreenShare={onStartScreenShare}
-          onStopScreenShare={onStopScreenShare}
-          onClose={() => setShowSourcesModal(false)}
         />
       )}
     </div>

@@ -20,7 +20,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     return url.toString();
   })();
 
-  const shareText = `Join my KinoRoom watch party (${roomCode}) — watching ${mediaTitle}`;
+  const shareText = `Join my Tmovies watch party (${roomCode}) — watching ${mediaTitle}`;
 
   const handleCopy = async (value: string, field: 'code' | 'link') => {
     try {
@@ -39,7 +39,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     }
     try {
       await navigator.share({
-        title: `KinoRoom · ${roomCode}`,
+        title: `Tmovies · ${roomCode}`,
         text: shareText,
         url: shareUrl,
       });

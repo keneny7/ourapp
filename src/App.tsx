@@ -8,11 +8,11 @@ import { PingPongArenaTab } from './components/PingPongArenaTab';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { ProfileTab } from './components/ProfileTab';
 import { TheaterTab } from './components/TheaterTab';
+import { useFirestorePingPong } from './hooks/useFirestorePingPong';
+import { useFirestoreTheater } from './hooks/useFirestoreTheater';
 import { useTmoviesAuthAndFriends } from './hooks/useTmoviesAuthAndFriends';
-import { useWatchPartySocket } from './hooks/useWatchPartySocket';
 import type { AppTab, RoomPrivacy } from './types/tmovies';
 import { triggerHaptic } from './utils/imageUpload';
-import { looksLikeUrl, parseMediaUrl } from './utils/mediaParser';
 
 export default function App() {
   const {
@@ -21,11 +21,13 @@ export default function App() {
     profile,
     profileLoaded,
     friends,
+    firestorePresenceMap,
     authError,
     signInWithGoogle,
     signOutUser,
     completeOnboarding,
     updateProfile,
+    updateUserRoomPresence,
     searchByUsername,
     sendFriendRequest,
     acceptFriendRequest,
@@ -43,72 +45,53 @@ export default function App() {
   );
 
   const {
-    connected,
-    latencyMs,
-    mySocketId,
     room,
-    reactions,
-    syncNotice,
-    localScreenStream,
-    remoteScreenStream,
-    latestBrowserScroll,
-    latestBrowserClick,
-    latestRemoteCommand,
-    friendPresence,
+    messages,
+    pendingSearchQuery,
+    setPendingSearchQuery,
     joinRequests,
-    pongChallenges,
-    activePongMatch,
-    createRoom,
-    joinRoom,
+    openSoloTheater,
+    createInviteRoom,
+    joinRoomByCode,
     leaveRoom,
-    syncPlayback,
-    syncSeek,
-    syncVolume,
-    changeMedia,
-    setControlMode,
-    navigateBrowser,
-    browserBack,
-    browserForward,
-    toggleBrowserUserAgent,
-    syncBrowserScroll,
-    syncBrowserClick,
-    reportPopupBlocked,
-    sendRemoteCommand,
-    forceResync,
-    sendChatMessage,
-    sendReaction,
-    startScreenShare,
-    stopScreenShare,
-    sendJoinRequest,
+    switchTheaterTab,
+    loadYouTubeLink,
+    syncYouTubePlayback,
+    loadBrowserUrl,
+    toggleControlMode,
+    sendRoomMessage,
+    requestJoinFriendRoom,
     respondJoinRequest,
-    setPrivacyPresence,
-    sendPongChallenge,
-    respondPongChallenge,
-    startPongPractice,
-    movePongPaddle,
-    changePongTheme,
-    requestPongRematch,
-    leavePongMatch,
-  } = useWatchPartySocket(
+  } = useFirestoreTheater(
     profile,
-    acceptedFriendUids,
-    () => setActiveTab('theater'),
-    () => setActiveTab('pong')
+    updateUserRoomPresence,
+    () => setActiveTab('theater')
   );
+
+  const {
+    activeMatch,
+    pongChallenges,
+    startPractice,
+    createPongRoom,
+    joinPongRoom,
+    challengeFriend,
+    respondChallenge,
+    movePaddle,
+    changeTheme,
+    requestRematch,
+    leaveMatch,
+  } = useFirestorePingPong(profile, () => setActiveTab('pong'));
 
   // Auto-join room if URL contains ?room=CODE once profile is ready
   useEffect(() => {
-    if (!profile || !connected || room || autoJoinedUrlRef.current) return;
+    if (!profile || room || autoJoinedUrlRef.current) return;
     const params = new URLSearchParams(window.location.search);
     const code = (params.get('room') || '').trim().toUpperCase();
     if (code.length >= 4) {
       autoJoinedUrlRef.current = true;
-      void joinRoom(code, {
-        name: profile.displayName,
-        avatarColor: profile.avatarColor,
-      });
+      void joinRoomByCode(code);
     }
-  }, [connected, joinRoom, profile, room]);
+  }, [joinRoomByCode, profile, room]);
 
   const handleToggleFullscreen = async () => {
     const next = !isFullscreen;
@@ -125,7 +108,6 @@ export default function App() {
   };
 
   const handleTogglePrivacy = async (next: RoomPrivacy) => {
-    setPrivacyPresence(next);
     await updateProfile({ roomPrivacy: next });
   };
 
@@ -155,7 +137,7 @@ export default function App() {
     (f) => f.status === 'pending' && f.isIncomingRequest
   ).length;
   const liveWatchingCount = acceptedFriendUids.filter(
-    (uid) => friendPresence[uid]?.online && friendPresence[uid]?.roomCode
+    (uid) => firestorePresenceMap[uid]?.online && firestorePresenceMap[uid]?.roomCode
   ).length;
 
   const navItems: Array<{
@@ -230,7 +212,7 @@ export default function App() {
               photoUrl={profile.photoUrl}
               color={profile.avatarColor}
               size="sm"
-              online={connected}
+              online
             />
             <span className="text-xs font-medium text-zinc-200">@{profile.username}</span>
           </button>
@@ -242,65 +224,28 @@ export default function App() {
         {activeTab === 'theater' && (
           <TheaterTab
             profile={profile}
-            connected={connected}
-            latencyMs={latencyMs}
-            mySocketId={mySocketId}
             room={room}
-            reactions={reactions}
-            syncNotice={syncNotice}
-            localScreenStream={localScreenStream}
-            remoteScreenStream={remoteScreenStream}
-            latestBrowserScroll={latestBrowserScroll}
-            latestBrowserClick={latestBrowserClick}
-            latestRemoteCommand={latestRemoteCommand}
+            messages={messages}
+            initialSearchQuery={pendingSearchQuery}
+            onClearInitialSearch={() => setPendingSearchQuery('')}
             isFullscreen={isFullscreen}
             onToggleFullscreen={handleToggleFullscreen}
-            onCreateRoom={async (initialMediaInput?: string) => {
+            onWatchSolo={(initialInput?: string) => {
               triggerHaptic(12);
-              const res = await createRoom({
-                name: profile.displayName,
-                avatarColor: profile.avatarColor,
-              });
-              if (!res.ok) return res;
-
-              const raw = (initialMediaInput || '').trim();
-              if (raw) {
-                if (looksLikeUrl(raw)) {
-                  changeMedia(parseMediaUrl(raw));
-                } else {
-                  navigateBrowser(
-                    `https://www.google.com/search?q=${encodeURIComponent(raw)}`,
-                    `Google: ${raw}`
-                  );
-                }
-              }
-              return res;
+              return openSoloTheater(initialInput);
             }}
-            onJoinCode={(code) =>
-              joinRoom(code, {
-                name: profile.displayName,
-                avatarColor: profile.avatarColor,
-              })
-            }
+            onCreateRoom={(initialInput?: string) => {
+              triggerHaptic(12);
+              return createInviteRoom(initialInput);
+            }}
+            onJoinCode={(code: string) => joinRoomByCode(code)}
             onLeaveRoom={leaveRoom}
-            onSyncPlayback={syncPlayback}
-            onSyncSeek={syncSeek}
-            onSyncVolume={syncVolume}
-            onChangeMedia={changeMedia}
-            onSetControlMode={setControlMode}
-            onNavigateBrowser={navigateBrowser}
-            onBrowserBack={browserBack}
-            onBrowserForward={browserForward}
-            onToggleBrowserUA={toggleBrowserUserAgent}
-            onSyncBrowserScroll={syncBrowserScroll}
-            onSyncBrowserClick={syncBrowserClick}
-            onReportPopupBlocked={reportPopupBlocked}
-            onSendRemoteCommand={sendRemoteCommand}
-            onForceResync={forceResync}
-            onStartScreenShare={startScreenShare}
-            onStopScreenShare={stopScreenShare}
-            onSendMessage={sendChatMessage}
-            onSendReaction={sendReaction}
+            onSwitchTab={switchTheaterTab}
+            onLoadYouTubeLink={loadYouTubeLink}
+            onSyncYouTubePlayback={syncYouTubePlayback}
+            onLoadBrowserUrl={loadBrowserUrl}
+            onToggleControlMode={toggleControlMode}
+            onSendMessage={sendRoomMessage}
             onTogglePrivacy={handleTogglePrivacy}
             onGoToFriends={() => setActiveTab('friends')}
           />
@@ -309,13 +254,20 @@ export default function App() {
         {activeTab === 'friends' && (
           <FriendsLiveTab
             friends={friends}
-            presenceMap={friendPresence}
+            presenceMap={firestorePresenceMap}
             onSearchUsername={searchByUsername}
             onSendFriendRequest={sendFriendRequest}
             onAcceptRequest={acceptFriendRequest}
             onDeclineOrRemove={declineOrRemoveFriend}
-            onRequestJoinFriend={sendJoinRequest}
-            onChallengePong={sendPongChallenge}
+            onRequestJoinFriend={(targetUid) => {
+              const p = firestorePresenceMap[targetUid];
+              return requestJoinFriendRoom(
+                targetUid,
+                p?.roomCode || '',
+                p?.roomPrivacy || 'ask'
+              );
+            }}
+            onChallengePong={challengeFriend}
           />
         )}
 
@@ -323,14 +275,16 @@ export default function App() {
           <PingPongArenaTab
             profile={profile}
             friends={friends}
-            presenceMap={friendPresence}
-            activeMatch={activePongMatch}
-            onChallengeFriend={sendPongChallenge}
-            onStartPractice={startPongPractice}
-            onMovePaddle={movePongPaddle}
-            onChangeTheme={changePongTheme}
-            onRematch={requestPongRematch}
-            onLeaveMatch={leavePongMatch}
+            presenceMap={firestorePresenceMap}
+            activeMatch={activeMatch}
+            onChallengeFriend={challengeFriend}
+            onStartPractice={startPractice}
+            onCreatePongRoom={createPongRoom}
+            onJoinPongRoom={joinPongRoom}
+            onMovePaddle={movePaddle}
+            onChangeTheme={changeTheme}
+            onRematch={requestRematch}
+            onLeaveMatch={leaveMatch}
             onRecordResult={recordPingPongResult}
           />
         )}
@@ -339,9 +293,11 @@ export default function App() {
           <ProfileTab
             profile={profile}
             onUpdateProfile={updateProfile}
-            onPrivacyChange={setPrivacyPresence}
+            onPrivacyChange={(next) => {
+              void handleTogglePrivacy(next);
+            }}
             onSignOut={async () => {
-              leaveRoom();
+              await leaveRoom();
               await signOutUser();
             }}
           />
@@ -391,7 +347,7 @@ export default function App() {
         joinRequests={joinRequests}
         pongChallenges={pongChallenges}
         onRespondJoin={respondJoinRequest}
-        onRespondPong={respondPongChallenge}
+        onRespondPong={respondChallenge}
       />
       <OfflineIndicator />
     </div>

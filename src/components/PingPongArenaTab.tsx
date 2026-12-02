@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
   Gamepad2,
+  KeyRound,
   Palette,
   RotateCcw,
   Trophy,
@@ -98,7 +101,9 @@ interface PingPongArenaTabProps {
     theme: PongThemeId
   ) => Promise<{ ok: boolean; error?: string }>;
   onStartPractice: (theme: PongThemeId) => void;
-  onMovePaddle: (matchId: string, x: number) => void;
+  onCreatePongRoom: (theme: PongThemeId) => Promise<{ ok: boolean; code?: string; error?: string }>;
+  onJoinPongRoom: (code: string) => Promise<{ ok: boolean; error?: string }>;
+  onMovePaddle: (matchId: string, y: number) => void;
   onChangeTheme: (matchId: string, theme: PongThemeId) => void;
   onRematch: (matchId: string) => void;
   onLeaveMatch: (matchId: string) => void;
@@ -121,6 +126,8 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
   activeMatch,
   onChallengeFriend,
   onStartPractice,
+  onCreatePongRoom,
+  onJoinPongRoom,
   onMovePaddle,
   onChangeTheme,
   onRematch,
@@ -130,6 +137,9 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
   const [selectedTheme, setSelectedTheme] = useState<PongThemeId>('obsidian');
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [challengeStatus, setChallengeStatus] = useState<string | null>(null);
+  const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [roomError, setRoomError] = useState<string | null>(null);
+  const [copiedMatchCode, setCopiedMatchCode] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const matchRef = useRef<PongMatchState | null>(activeMatch);
@@ -171,7 +181,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
     if (hit && hit.id !== lastHitIdRef.current) {
       lastHitIdRef.current = hit.id;
       const hx = isP2 ? 1 - hit.x : hit.x;
-      const hy = isP2 ? 1 - hit.y : hit.y;
+      const hy = hit.y;
 
       for (let i = 0; i < 16; i++) {
         const angle = (Math.PI * 2 * i) / 16 + Math.random() * 0.3;
@@ -209,7 +219,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
     }
   }, [activeMatch, onRecordResult, profile.uid, soundEnabled]);
 
-  // Canvas 60fps Renderer
+  // Canvas 60fps Renderer (Horizontal Left-vs-Right Table, vertical paddle motion along Y)
   useEffect(() => {
     if (!activeMatch) return;
     let rafId = 0;
@@ -224,8 +234,8 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
 
       const rect = canvas.getBoundingClientRect();
       const dpr = window.devicePixelRatio || 1;
-      const w = Math.max(280, Math.floor(rect.width));
-      const h = Math.max(360, Math.floor(rect.height));
+      const w = Math.max(300, Math.floor(rect.width));
+      const h = Math.max(260, Math.floor(rect.height));
 
       if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
         canvas.width = w * dpr;
@@ -257,12 +267,12 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
       ctx.fill();
       ctx.stroke();
 
-      // Center vertical line & net
+      // Center horizontal guide line & vertical dashed net
       ctx.strokeStyle = 'rgba(255,255,255,0.06)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(w / 2, pad);
-      ctx.lineTo(w / 2, h - pad);
+      ctx.moveTo(pad, h / 2);
+      ctx.lineTo(w - pad, h / 2);
       ctx.stroke();
 
       ctx.save();
@@ -270,22 +280,24 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
       ctx.lineWidth = 2.5;
       ctx.setLineDash([8, 6]);
       ctx.beginPath();
-      ctx.moveTo(pad, h / 2);
-      ctx.lineTo(w - pad, h / 2);
+      ctx.moveTo(w / 2, pad);
+      ctx.lineTo(w / 2, h - pad);
       ctx.stroke();
       ctx.restore();
 
-      // Perspective transform: always put current user at bottom!
-      const bottomPlayer = isP2 ? match.player2 : match.player1;
-      const topPlayer = isP2 ? match.player1 : match.player2;
-      const bottomX = isP2 ? 1 - match.p2X : match.p1X;
-      const topX = isP2 ? 1 - match.p1X : match.p2X;
+      // Perspective transform: current user is ALWAYS on Left paddle (x = 0.065)
+      const leftPlayer = isP2 ? match.player2 : match.player1;
+      const rightPlayer = isP2 ? match.player1 : match.player2;
+      const leftY = isP2 ? match.p2Y : match.p1Y;
+      const rightY = isP2 ? match.p1Y : match.p2Y;
       const bx = isP2 ? 1 - match.ballX : match.ballX;
-      const by = isP2 ? 1 - match.ballY : match.ballY;
+      const by = match.ballY;
 
       // Trail update
-      trailRef.current.push({ x: bx, y: by });
-      if (trailRef.current.length > 14) trailRef.current.shift();
+      if (match.status === 'playing') {
+        trailRef.current.push({ x: bx, y: by });
+        if (trailRef.current.length > 14) trailRef.current.shift();
+      }
 
       // Draw Ball Motion Trail
       for (let i = 0; i < trailRef.current.length; i++) {
@@ -294,7 +306,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
         ctx.fillStyle = palette.ballColor;
         ctx.globalAlpha = ratio * 0.25;
         ctx.beginPath();
-        ctx.arc(pt.x * w, pt.y * h, 4 + ratio * 5, 0, Math.PI * 2);
+        ctx.arc(pt.x * w, pt.y * h, 3.5 + ratio * 4.5, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
@@ -305,13 +317,13 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
       ctx.shadowBlur = 16;
       ctx.fillStyle = palette.ballColor;
       ctx.beginPath();
-      ctx.arc(bx * w, by * h, 8.5, 0, Math.PI * 2);
+      ctx.arc(bx * w, by * h, 8, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
 
-      // Draw Paddles + Avatar Badges alongside paddles
-      const paddleW = w * 0.25;
-      const paddleH = 12;
+      // Draw Vertical Paddles + Avatar Badges
+      const paddleW = 12;
+      const paddleH = h * 0.25;
 
       const drawPaddleWithBadge = (
         cxNorm: number,
@@ -331,10 +343,10 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
         ctx.fill();
         ctx.restore();
 
-        // Circular player avatar badge adjacent to paddle
-        const badgeR = 13;
-        const badgeX = Math.min(w - pad - badgeR - 4, px + paddleW + badgeR + 8);
-        const badgeY = cyNorm * h;
+        const badgeR = 12;
+        const badgeX = cxNorm * w;
+        const badgeY =
+          py > pad + badgeR * 2 + 8 ? py - badgeR - 6 : py + paddleH + badgeR + 6;
         const img = avatarImgCacheRef.current[playerInfo.uid];
 
         ctx.save();
@@ -349,7 +361,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
           ctx.fillStyle = playerInfo.avatarColor;
           ctx.fillRect(badgeX - badgeR, badgeY - badgeR, badgeR * 2, badgeR * 2);
           ctx.fillStyle = '#FFFFFF';
-          ctx.font = 'bold 10px sans-serif';
+          ctx.font = 'bold 9px sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(getInitials(playerInfo.name), badgeX, badgeY);
@@ -363,8 +375,8 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
         ctx.stroke();
       };
 
-      drawPaddleWithBadge(topX, 0.065, palette.p2Color, topPlayer);
-      drawPaddleWithBadge(bottomX, 0.935, palette.p1Color, bottomPlayer);
+      drawPaddleWithBadge(0.065, leftY, palette.p1Color, leftPlayer);
+      drawPaddleWithBadge(0.935, rightY, palette.p2Color, rightPlayer);
 
       // Update & Draw Particle Sparks
       const nextParticles: Particle[] = [];
@@ -393,17 +405,19 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
     return () => cancelAnimationFrame(rafId);
   }, [activeMatch, profile.uid]);
 
-  // Keyboard paddle controls for desktop convenience
+  // Keyboard vertical paddle controls (ArrowUp / ArrowDown / W / S)
   useEffect(() => {
     if (!activeMatch || activeMatch.status !== 'playing') return;
     const isP2 = activeMatch.player2.uid === profile.uid;
-    let cur = isP2 ? 1 - activeMatch.p2X : activeMatch.p1X;
+    let cur = isP2 ? activeMatch.p2Y : activeMatch.p1Y;
 
     const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+      if (e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+        e.preventDefault();
         cur = Math.max(0.125, cur - 0.06);
         onMovePaddle(activeMatch.matchId, cur);
-      } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+      } else if (e.key === 'ArrowDown' || e.key === 's' || e.key === 'S') {
+        e.preventDefault();
         cur = Math.min(0.875, cur + 0.06);
         onMovePaddle(activeMatch.matchId, cur);
       }
@@ -412,12 +426,45 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
     return () => window.removeEventListener('keydown', handleKey);
   }, [activeMatch, onMovePaddle, profile.uid]);
 
-  const handlePointerInput = (clientX: number) => {
+  const handlePointerInput = (clientY: number) => {
     if (!activeMatch || !canvasRef.current || activeMatch.status !== 'playing') return;
     const rect = canvasRef.current.getBoundingClientRect();
-    const normX = (clientX - rect.left) / rect.width;
-    const clamped = Math.max(0.125, Math.min(0.875, normX));
+    const normY = (clientY - rect.top) / rect.height;
+    const clamped = Math.max(0.125, Math.min(0.875, normY));
     onMovePaddle(activeMatch.matchId, clamped);
+  };
+
+  const handleCopyMatchCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+    } catch {
+      // Fallback ignored
+    }
+    setCopiedMatchCode(true);
+    setTimeout(() => setCopiedMatchCode(false), 2000);
+  };
+
+  const handleCreateRoom = async () => {
+    setRoomError(null);
+    const res = await onCreatePongRoom(selectedTheme);
+    if (!res.ok) {
+      setRoomError(res.error || 'Could not create Ping-Pong room.');
+    }
+  };
+
+  const handleJoinRoomSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRoomError(null);
+    if (!joinCodeInput.trim()) {
+      setRoomError('Enter a 6-character Ping-Pong match code.');
+      return;
+    }
+    const res = await onJoinPongRoom(joinCodeInput);
+    if (!res.ok) {
+      setRoomError(res.error || 'Match not found.');
+    } else {
+      setJoinCodeInput('');
+    }
   };
 
   if (activeMatch) {
@@ -429,7 +476,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
     const didIWin = activeMatch.winnerUid === profile.uid;
 
     return (
-      <div className="flex-1 flex flex-col max-w-2xl mx-auto w-full px-3 sm:px-6 py-3 pb-20 lg:pb-6 min-h-0">
+      <div className="flex-1 flex flex-col max-w-3xl mx-auto w-full px-3 sm:px-6 py-3 pb-20 lg:pb-6 min-h-0">
         {/* Live VS Scoreboard with Both Players' Photos */}
         <div className="rounded-2xl bg-[#121216] border border-white/[0.08] px-4 py-3 mb-3 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -469,7 +516,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
           </div>
         </div>
 
-        {/* Table Controls Strip (Theme Picker + Sound + Exit) */}
+        {/* Table Controls Strip (Theme Picker + Match Code + Sound + Exit) */}
         <div className="flex items-center justify-between gap-2 mb-2.5 shrink-0">
           <div className="flex items-center gap-1.5 overflow-x-auto">
             {(Object.keys(THEMES) as PongThemeId[]).map((tId) => (
@@ -489,6 +536,20 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {activeMatch.code && (
+              <button
+                type="button"
+                onClick={() => void handleCopyMatchCode(activeMatch.code!)}
+                className="min-h-[36px] px-2.5 rounded-xl bg-[#16161F] border border-white/[0.1] text-white font-mono text-[11px] flex items-center gap-1.5 cursor-pointer"
+              >
+                <span>{activeMatch.code}</span>
+                {copiedMatchCode ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5 text-cyan-400" />
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setSoundEnabled((s) => !s)}
@@ -509,17 +570,58 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
         </div>
 
         {/* Interactive Touch-Drag Table Canvas */}
-        <div className="relative flex-1 min-h-[340px] rounded-3xl overflow-hidden border border-white/[0.1] bg-[#09090D]">
+        <div className="relative flex-1 min-h-[280px] rounded-3xl overflow-hidden border border-white/[0.1] bg-[#09090D]">
           <canvas
             ref={canvasRef}
-            onPointerDown={(e) => handlePointerInput(e.clientX)}
+            onPointerDown={(e) => handlePointerInput(e.clientY)}
             onPointerMove={(e) => {
               if (e.buttons > 0 || e.pointerType === 'touch' || e.pointerType === 'mouse') {
-                handlePointerInput(e.clientX);
+                handlePointerInput(e.clientY);
               }
             }}
-            className="w-full h-full touch-none block cursor-crosshair"
+            className="w-full h-full touch-none block cursor-ns-resize"
           />
+
+          {/* Waiting for Opponent Overlay (6-character match code) */}
+          {activeMatch.status === 'waiting' && (
+            <div className="absolute inset-0 bg-black/80 backdrop-blur-md flex items-center justify-center p-6">
+              <div className="max-w-xs w-full rounded-3xl bg-[#14141C] border border-white/[0.12] p-6 text-center space-y-4">
+                <Gamepad2 className="w-9 h-9 text-cyan-400 mx-auto" />
+                <div>
+                  <h3 className="font-display text-lg font-bold text-white">
+                    Waiting for Opponent...
+                  </h3>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    Share this 6-character code so a friend can join the Ping-Pong match immediately.
+                  </p>
+                </div>
+
+                {activeMatch.code && (
+                  <div className="rounded-2xl bg-[#09090B] border border-white/[0.1] p-3.5 flex items-center justify-between gap-3">
+                    <span className="font-mono text-xl font-bold tracking-[0.18em] text-white">
+                      {activeMatch.code}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyMatchCode(activeMatch.code!)}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedMatchCode ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedMatchCode ? 'Copied' : 'Copy Code'}</span>
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => onLeaveMatch(activeMatch.matchId)}
+                  className="w-full min-h-[42px] rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-medium text-zinc-300 cursor-pointer"
+                >
+                  Cancel Match
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Match Over & Instant Rematch Overlay */}
           {activeMatch.status === 'finished' && (
@@ -572,6 +674,10 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
             </div>
           )}
         </div>
+
+        <p className="text-[11px] text-zinc-500 text-center mt-2 shrink-0">
+          Drag up/down on the table (or use Arrow Up/Down / W/S) to move your paddle.
+        </p>
       </div>
     );
   }
@@ -581,7 +687,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
     <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6 max-w-5xl mx-auto w-full space-y-6 pb-24 lg:pb-8">
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         {/* Left Arena Showcase */}
-        <div className="lg:col-span-6 rounded-3xl overflow-hidden bg-[#121216] border border-white/[0.08] relative min-h-[280px] flex flex-col justify-end">
+        <div className="lg:col-span-6 rounded-3xl overflow-hidden bg-[#121216] border border-white/[0.08] relative min-h-[300px] flex flex-col justify-end">
           <img
             src="/src/assets/images/pingpong_table_obsidian_1796170622028.jpg"
             alt="Obsidian neon Ping-Pong arena"
@@ -589,7 +695,7 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
             className="absolute inset-0 w-full h-full object-cover opacity-80"
           />
           <div
-            className="absolute inset-0 bg-gradient-to-t from-[#09090B] via-[#09090B]/60 to-transparent"
+            className="absolute inset-0 bg-gradient-to-t from-[#09090B] via-[#09090B]/70 to-transparent"
             aria-hidden="true"
           />
           <div className="relative z-10 p-6 space-y-3">
@@ -600,24 +706,60 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
               1v1 Neon Ping-Pong
             </h1>
             <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
-              Challenge any online friend during a movie break, pick your table skin, and drag
-              your paddle in real time.
+              Play solo vs AI Bot anytime, create a 6-character match code for a friend, or challenge an online friend directly.
             </p>
 
-            {/* Quick Practice Match */}
-            <button
-              type="button"
-              onClick={() => onStartPractice(selectedTheme)}
-              className="min-h-[46px] px-5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-display font-bold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer"
-            >
-              <Gamepad2 className="w-4 h-4" />
-              <span>Quick Solo Practice Match</span>
-            </button>
+            <div className="flex flex-wrap gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => onStartPractice(selectedTheme)}
+                className="min-h-[46px] px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-display font-bold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Gamepad2 className="w-4 h-4" />
+                <span>Practice vs Bot</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCreateRoom()}
+                className="min-h-[46px] px-4 rounded-xl bg-[#E11D48] hover:bg-[#BE123C] text-white font-display font-bold text-xs inline-flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <KeyRound className="w-4 h-4" />
+                <span>Create 1v1 Code</span>
+              </button>
+            </div>
           </div>
         </div>
 
-        {/* Right Theme Picker + Challenge Online Friends */}
+        {/* Right Theme Picker + Join by Code + Challenge Online Friends */}
         <div className="lg:col-span-6 flex flex-col gap-5">
+          {/* Join 1v1 Match by Code */}
+          <section className="rounded-3xl bg-[#121216] border border-white/[0.08] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-sm font-semibold text-white">
+                Join 1v1 Match by Code
+              </h2>
+              <span className="text-[11px] font-mono text-zinc-400">e.g. PP4829</span>
+            </div>
+            <form onSubmit={handleJoinRoomSubmit} className="flex gap-2">
+              <input
+                type="text"
+                maxLength={10}
+                value={joinCodeInput}
+                onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
+                placeholder="Enter Ping-Pong code..."
+                className="flex-1 min-h-[44px] px-3.5 rounded-xl bg-[#09090B] border border-white/[0.1] font-mono text-sm tracking-[0.16em] uppercase text-white focus:outline-none focus:border-cyan-500"
+              />
+              <button
+                type="submit"
+                className="min-h-[44px] px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 text-xs font-bold cursor-pointer"
+              >
+                Join Match
+              </button>
+            </form>
+            {roomError && <p className="text-xs text-rose-400">{roomError}</p>}
+          </section>
+
           {/* Table Skins */}
           <section className="rounded-3xl bg-[#121216] border border-white/[0.08] p-5 space-y-3">
             <div className="flex items-center gap-2">
@@ -667,12 +809,12 @@ export const PingPongArenaTab: React.FC<PingPongArenaTabProps> = ({
             )}
 
             {acceptedOnlineFriends.length === 0 ? (
-              <div className="py-8 text-center space-y-1.5">
+              <div className="py-6 text-center space-y-1.5">
                 <p className="text-xs font-medium text-zinc-300">
                   No friends online right now
                 </p>
                 <p className="text-xs text-zinc-500">
-                  Add friends in Friends Live or launch a Solo Practice Match on the left.
+                  Start Practice vs Bot or create a 1v1 code to share with a friend.
                 </p>
               </div>
             ) : (

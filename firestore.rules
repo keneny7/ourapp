@@ -27,6 +27,10 @@ service cloud.firestore {
       return handle is string && handle.size() >= 3 && handle.size() <= 20 && handle.matches('^[a-z0-9_]+$');
     }
 
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 16 && code.matches('^[A-Z0-9\\-]+$');
+    }
+
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll([
           'uid',
@@ -49,6 +53,11 @@ service cloud.firestore {
           'roomPrivacy',
           'pingPongWins',
           'pingPongLosses',
+          'isOnline',
+          'lastSeen',
+          'currentRoomCode',
+          'watchingTitle',
+          'watchingSource',
           'createdAt',
           'updatedAt'
         ])
@@ -67,6 +76,11 @@ service cloud.firestore {
         && data.pingPongWins >= 0
         && data.pingPongLosses is int
         && data.pingPongLosses >= 0
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('lastSeen' in data) || data.lastSeen is timestamp)
+        && (!('currentRoomCode' in data) || (data.currentRoomCode is string && data.currentRoomCode.size() <= 16))
+        && (!('watchingTitle' in data) || (data.watchingTitle is string && data.watchingTitle.size() <= 140))
+        && (!('watchingSource' in data) || (data.watchingSource is string && data.watchingSource.size() <= 24))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -103,6 +117,292 @@ service cloud.firestore {
         && pairId == (data.uid1 + '_' + data.uid2)
         && (data.requesterUid == data.uid1 || data.requesterUid == data.uid2)
         && (data.status == 'pending' || data.status == 'accepted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTheaterRoom(data, roomCode) {
+      return data.keys().hasAll([
+          'code',
+          'hostUid',
+          'hostName',
+          'isSolo',
+          'controlMode',
+          'activeTab',
+          'youtubeUrl',
+          'youtubeEmbedUrl',
+          'videoId',
+          'browserUrl',
+          'title',
+          'isPlaying',
+          'currentTime',
+          'playbackRate',
+          'updatedByUid',
+          'updatedByName',
+          'memberUids',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'hostUid',
+          'hostName',
+          'isSolo',
+          'controlMode',
+          'activeTab',
+          'youtubeUrl',
+          'youtubeEmbedUrl',
+          'videoId',
+          'browserUrl',
+          'title',
+          'isPlaying',
+          'currentTime',
+          'playbackRate',
+          'updatedByUid',
+          'updatedByName',
+          'memberUids',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidRoomCode(roomCode)
+        && data.code == roomCode
+        && isValidId(data.hostUid)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 40
+        && data.isSolo is bool
+        && (data.controlMode == 'shared' || data.controlMode == 'host')
+        && (data.activeTab == 'youtube' || data.activeTab == 'browser' || data.activeTab == 'search')
+        && data.youtubeUrl is string && data.youtubeUrl.size() <= 1000
+        && data.youtubeEmbedUrl is string && data.youtubeEmbedUrl.size() <= 1000
+        && data.videoId is string && data.videoId.size() <= 32
+        && data.browserUrl is string && data.browserUrl.size() <= 2000
+        && data.title is string && data.title.size() <= 140
+        && data.isPlaying is bool
+        && (data.currentTime is int || data.currentTime is float) && data.currentTime >= 0
+        && (data.playbackRate is int || data.playbackRate is float) && data.playbackRate > 0 && data.playbackRate <= 4
+        && isValidId(data.updatedByUid)
+        && data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 40
+        && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 25 && data.memberUids[0] is string
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTheaterMessage(data, roomCode, messageId) {
+      return data.keys().hasAll([
+          'id',
+          'roomCode',
+          'senderUid',
+          'senderName',
+          'senderColor',
+          'text',
+          'kind',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'roomCode',
+          'senderUid',
+          'senderName',
+          'senderColor',
+          'text',
+          'kind',
+          'createdAt'
+        ])
+        && data.id == messageId
+        && data.roomCode == roomCode
+        && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 40
+        && data.senderColor is string && data.senderColor.size() == 7 && data.senderColor.matches('^#[0-9A-Fa-f]{6}$')
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 500
+        && (data.kind == 'chat' || data.kind == 'system')
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPongRoom(data, matchCode) {
+      return data.keys().hasAll([
+          'code',
+          'hostUid',
+          'guestUid',
+          'status',
+          'theme',
+          'player1Name',
+          'player1Username',
+          'player1Photo',
+          'player1Color',
+          'player1Wins',
+          'player1Losses',
+          'player2Name',
+          'player2Username',
+          'player2Photo',
+          'player2Color',
+          'player2Wins',
+          'player2Losses',
+          'p1Y',
+          'p2Y',
+          'ballX',
+          'ballY',
+          'ballVX',
+          'ballVY',
+          'p1Score',
+          'p2Score',
+          'targetScore',
+          'winnerUid',
+          'lastHitId',
+          'lastHitKind',
+          'lastHitX',
+          'lastHitY',
+          'lastHitColor',
+          'rematchVotes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'hostUid',
+          'guestUid',
+          'status',
+          'theme',
+          'player1Name',
+          'player1Username',
+          'player1Photo',
+          'player1Color',
+          'player1Wins',
+          'player1Losses',
+          'player2Name',
+          'player2Username',
+          'player2Photo',
+          'player2Color',
+          'player2Wins',
+          'player2Losses',
+          'p1Y',
+          'p2Y',
+          'ballX',
+          'ballY',
+          'ballVX',
+          'ballVY',
+          'p1Score',
+          'p2Score',
+          'targetScore',
+          'winnerUid',
+          'lastHitId',
+          'lastHitKind',
+          'lastHitX',
+          'lastHitY',
+          'lastHitColor',
+          'rematchVotes',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidRoomCode(matchCode)
+        && data.code == matchCode
+        && isValidId(data.hostUid)
+        && data.guestUid is string && data.guestUid.size() <= 128
+        && (data.status == 'waiting' || data.status == 'playing' || data.status == 'finished')
+        && (data.theme == 'obsidian' || data.theme == 'emerald' || data.theme == 'gold' || data.theme == 'cyber')
+        && data.player1Name is string && data.player1Name.size() <= 40
+        && data.player1Username is string && data.player1Username.size() <= 20
+        && data.player1Photo is string && data.player1Photo.size() <= 250000
+        && data.player1Color is string && data.player1Color.size() <= 9
+        && data.player1Wins is int && data.player1Wins >= 0
+        && data.player1Losses is int && data.player1Losses >= 0
+        && data.player2Name is string && data.player2Name.size() <= 40
+        && data.player2Username is string && data.player2Username.size() <= 20
+        && data.player2Photo is string && data.player2Photo.size() <= 250000
+        && data.player2Color is string && data.player2Color.size() <= 9
+        && data.player2Wins is int && data.player2Wins >= 0
+        && data.player2Losses is int && data.player2Losses >= 0
+        && (data.p1Y is int || data.p1Y is float) && data.p1Y >= 0 && data.p1Y <= 1
+        && (data.p2Y is int || data.p2Y is float) && data.p2Y >= 0 && data.p2Y <= 1
+        && (data.ballX is int || data.ballX is float) && data.ballX >= -0.2 && data.ballX <= 1.2
+        && (data.ballY is int || data.ballY is float) && data.ballY >= -0.2 && data.ballY <= 1.2
+        && (data.ballVX is int || data.ballVX is float)
+        && (data.ballVY is int || data.ballVY is float)
+        && data.p1Score is int && data.p1Score >= 0 && data.p1Score <= 99
+        && data.p2Score is int && data.p2Score >= 0 && data.p2Score <= 99
+        && data.targetScore is int && data.targetScore >= 1 && data.targetScore <= 21
+        && data.winnerUid is string && data.winnerUid.size() <= 128
+        && data.lastHitId is string && data.lastHitId.size() <= 64
+        && (data.lastHitKind == 'none' || data.lastHitKind == 'paddle' || data.lastHitKind == 'wall' || data.lastHitKind == 'score')
+        && (data.lastHitX is int || data.lastHitX is float)
+        && (data.lastHitY is int || data.lastHitY is float)
+        && data.lastHitColor is string && data.lastHitColor.size() <= 16
+        && data.rematchVotes is list && data.rematchVotes.size() <= 2
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPongChallenge(data) {
+      return data.keys().hasAll([
+          'fromUid',
+          'fromName',
+          'fromUsername',
+          'fromPhotoUrl',
+          'fromColor',
+          'toUid',
+          'matchCode',
+          'theme',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'fromUid',
+          'fromName',
+          'fromUsername',
+          'fromPhotoUrl',
+          'fromColor',
+          'toUid',
+          'matchCode',
+          'theme',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.fromUid)
+        && data.fromName is string && data.fromName.size() >= 1 && data.fromName.size() <= 40
+        && data.fromUsername is string && data.fromUsername.size() <= 20
+        && data.fromPhotoUrl is string && data.fromPhotoUrl.size() <= 250000
+        && data.fromColor is string && data.fromColor.size() <= 9
+        && isValidId(data.toUid)
+        && isValidRoomCode(data.matchCode)
+        && (data.theme == 'obsidian' || data.theme == 'emerald' || data.theme == 'gold' || data.theme == 'cyber')
+        && (data.status == 'pending' || data.status == 'accepted' || data.status == 'declined')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJoinRequest(data) {
+      return data.keys().hasAll([
+          'fromUid',
+          'fromName',
+          'fromUsername',
+          'fromPhotoUrl',
+          'fromColor',
+          'toUid',
+          'roomCode',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'fromUid',
+          'fromName',
+          'fromUsername',
+          'fromPhotoUrl',
+          'fromColor',
+          'toUid',
+          'roomCode',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.fromUid)
+        && data.fromName is string && data.fromName.size() >= 1 && data.fromName.size() <= 40
+        && data.fromUsername is string && data.fromUsername.size() <= 20
+        && data.fromPhotoUrl is string && data.fromPhotoUrl.size() <= 250000
+        && data.fromColor is string && data.fromColor.size() <= 9
+        && isValidId(data.toUid)
+        && isValidRoomCode(data.roomCode)
+        && (data.status == 'pending' || data.status == 'approved' || data.status == 'declined')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -152,6 +452,7 @@ service cloud.firestore {
         && isValidUserProfile(incoming(), userId)
         && incoming().pingPongWins == 0
         && incoming().pingPongLosses == 0
+        && (!('lastSeen' in incoming()) || incoming().lastSeen == request.time)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -164,6 +465,11 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'avatarColor', 'roomPrivacy', 'username', 'updatedAt']))
+          ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['isOnline', 'lastSeen', 'currentRoomCode', 'watchingTitle', 'watchingSource', 'updatedAt'])
+            && (!('lastSeen' in incoming().diff(existing()).affectedKeys()) || incoming().lastSeen == request.time)
+          )
           ||
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['pingPongWins', 'pingPongLosses', 'updatedAt'])
@@ -229,6 +535,226 @@ service cloud.firestore {
       allow delete: if isSignedIn()
         && isValidId(pairId)
         && (existing().uid1 == request.auth.uid || existing().uid2 == request.auth.uid);
+    }
+
+    match /rooms/{roomCode} {
+      allow get: if isSignedIn() && isValidRoomCode(roomCode);
+      allow list: if isSignedIn() && (request.auth.uid in resource.data.memberUids);
+
+      allow create: if isSignedIn()
+        && isValidRoomCode(roomCode)
+        && isValidTheaterRoom(incoming(), roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidRoomCode(roomCode)
+        && isValidTheaterRoom(incoming(), roomCode)
+        && incoming().code == existing().code
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            (existing().controlMode == 'shared' || existing().hostUid == request.auth.uid)
+            && incoming().updatedByUid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isSolo',
+              'controlMode',
+              'activeTab',
+              'youtubeUrl',
+              'youtubeEmbedUrl',
+              'videoId',
+              'browserUrl',
+              'title',
+              'isPlaying',
+              'currentTime',
+              'playbackRate',
+              'updatedByUid',
+              'updatedByName',
+              'memberUids',
+              'updatedAt'
+            ])
+          )
+          ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
+        );
+
+      allow delete: if isSignedIn()
+        && isValidRoomCode(roomCode)
+        && existing().hostUid == request.auth.uid;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow list: if isSignedIn()
+          && resource.data.roomCode == roomCode;
+
+        allow create: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(messageId)
+          && isValidTheaterMessage(incoming(), roomCode, messageId)
+          && incoming().senderUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomCode));
+
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    match /pongRooms/{matchCode} {
+      allow get: if isSignedIn() && isValidRoomCode(matchCode);
+      allow list: if isSignedIn()
+        && (resource.data.hostUid == request.auth.uid || resource.data.guestUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidRoomCode(matchCode)
+        && isValidPongRoom(incoming(), matchCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidRoomCode(matchCode)
+        && isValidPongRoom(incoming(), matchCode)
+        && incoming().code == existing().code
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().status == 'waiting'
+            && existing().guestUid == ''
+            && incoming().guestUid == request.auth.uid
+            && incoming().status == 'playing'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'guestUid',
+              'player2Name',
+              'player2Username',
+              'player2Photo',
+              'player2Color',
+              'player2Wins',
+              'player2Losses',
+              'status',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            existing().hostUid == request.auth.uid
+            && incoming().guestUid == existing().guestUid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'p1Y',
+              'ballX',
+              'ballY',
+              'ballVX',
+              'ballVY',
+              'p1Score',
+              'p2Score',
+              'status',
+              'winnerUid',
+              'lastHitId',
+              'lastHitKind',
+              'lastHitX',
+              'lastHitY',
+              'lastHitColor',
+              'theme',
+              'rematchVotes',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            existing().guestUid == request.auth.uid
+            && incoming().guestUid == existing().guestUid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'p2Y',
+              'theme',
+              'rematchVotes',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isSignedIn()
+        && isValidRoomCode(matchCode)
+        && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+    }
+
+    match /pongChallenges/{challengeId} {
+      allow get: if isSignedIn()
+        && isValidId(challengeId)
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(challengeId)
+        && isValidPongChallenge(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().toUid));
+
+      allow update: if isSignedIn()
+        && isValidId(challengeId)
+        && isValidPongChallenge(incoming())
+        && existing().toUid == request.auth.uid
+        && existing().status == 'pending'
+        && (incoming().status == 'accepted' || incoming().status == 'declined')
+        && incoming().fromUid == existing().fromUid
+        && incoming().toUid == existing().toUid
+        && incoming().matchCode == existing().matchCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isSignedIn()
+        && isValidId(challengeId)
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+    }
+
+    match /joinRequests/{requestId} {
+      allow get: if isSignedIn()
+        && isValidId(requestId)
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidJoinRequest(incoming())
+        && incoming().fromUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().toUid));
+
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidJoinRequest(incoming())
+        && existing().toUid == request.auth.uid
+        && existing().status == 'pending'
+        && (incoming().status == 'approved' || incoming().status == 'declined')
+        && incoming().fromUid == existing().fromUid
+        && incoming().toUid == existing().toUid
+        && incoming().roomCode == existing().roomCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isSignedIn()
+        && isValidId(requestId)
+        && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid);
     }
 
     match /pingPongMatches/{matchId} {

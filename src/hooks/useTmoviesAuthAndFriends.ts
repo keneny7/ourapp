@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -15,13 +15,16 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  Timestamp,
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
 import type {
   FriendEntry,
+  FriendPresence,
   FriendshipDoc,
   PongThemeId,
   RoomPrivacy,
@@ -40,7 +43,11 @@ export function sanitizeUsername(raw: string): string {
 export function extractFirestoreErrorMessage(err: unknown): string {
   if (err instanceof Error) {
     try {
-      const parsed = JSON.parse(err.message) as { error?: string; operationType?: string; path?: string };
+      const parsed = JSON.parse(err.message) as {
+        error?: string;
+        operationType?: string;
+        path?: string;
+      };
       if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
         return parsed.error;
       }
@@ -52,6 +59,25 @@ export function extractFirestoreErrorMessage(err: unknown): string {
   return typeof err === 'string' && err.trim() ? err : 'Unexpected Firestore error.';
 }
 
+export function toTimestampMillis(value: unknown): number {
+  if (!value) return 0;
+  if (value instanceof Timestamp) return value.toMillis();
+  if (typeof value === 'number') return value;
+  if (typeof value === 'object' && value !== null) {
+    const maybe = value as { toMillis?: () => number; seconds?: number };
+    if (typeof maybe.toMillis === 'function') return maybe.toMillis();
+    if (typeof maybe.seconds === 'number') return maybe.seconds * 1000;
+  }
+  return 0;
+}
+
+export function isProfileOnline(profile?: UserProfile | null, nowMs = Date.now()): boolean {
+  if (!profile || profile.isOnline !== true) return false;
+  const lastSeenMs = toTimestampMillis(profile.lastSeen);
+  if (!lastSeenMs) return false;
+  return nowMs - lastSeenMs <= 60_000;
+}
+
 export function useTmoviesAuthAndFriends() {
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -59,6 +85,18 @@ export function useTmoviesAuthAndFriends() {
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [friends, setFriends] = useState<FriendEntry[]>([]);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const hasProfileRef = useRef(false);
+  hasProfileRef.current = Boolean(profile);
+
+  // Periodically refresh local clock so 60-second lastSeen expiry updates live
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, []);
 
   // Listen to Firebase Auth
   useEffect(() => {
@@ -76,7 +114,7 @@ export function useTmoviesAuthAndFriends() {
     return unsub;
   }, []);
 
-  // Listen to authenticated user's profile doc
+  // Listen to authenticated user's profile doc in real time
   useEffect(() => {
     if (!authReady || !authUser) return;
     const path = `users/${authUser.uid}`;
@@ -97,7 +135,53 @@ export function useTmoviesAuthAndFriends() {
     return unsub;
   }, [authReady, authUser]);
 
-  // Listen to permanent friendships and pending requests (both uid1 and uid2 sides)
+  // Real-time online presence: set isOnline=true & lastSeen on sign-in, heartbeat every 15s, isOnline=false on beforeunload
+  useEffect(() => {
+    if (!authReady || !authUser || !profileLoaded || !profile) return;
+    const uid = authUser.uid;
+    const userRef = doc(db, 'users', uid);
+
+    const markOnline = async () => {
+      try {
+        await updateDoc(userRef, {
+          isOnline: true,
+          lastSeen: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        console.error('Presence heartbeat failed:', err);
+      }
+    };
+
+    const markOffline = () => {
+      void updateDoc(userRef, {
+        isOnline: false,
+        currentRoomCode: '',
+        watchingTitle: '',
+        watchingSource: '',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    };
+
+    void markOnline();
+    const interval = setInterval(() => {
+      void markOnline();
+    }, 15_000);
+
+    const handleBeforeUnload = () => {
+      markOffline();
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handleBeforeUnload);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handleBeforeUnload);
+    };
+  }, [authReady, authUser, profileLoaded, Boolean(profile)]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Listen to permanent friendships and pending requests + subscribe via onSnapshot to each friend's user doc
   useEffect(() => {
     if (!authReady || !authUser || !profile) {
       setFriends([]);
@@ -107,8 +191,10 @@ export function useTmoviesAuthAndFriends() {
     const uid = authUser.uid;
     const side1Map = new Map<string, FriendshipDoc>();
     const side2Map = new Map<string, FriendshipDoc>();
+    const friendProfileCache = new Map<string, UserProfile>();
+    const friendUnsubs = new Map<string, Unsubscribe>();
 
-    const rebuildFriends = async () => {
+    const emitSortedFriends = () => {
       const merged = new Map<string, FriendshipDoc>();
       side1Map.forEach((v, k) => merged.set(k, v));
       side2Map.forEach((v, k) => merged.set(k, v));
@@ -116,18 +202,14 @@ export function useTmoviesAuthAndFriends() {
       const entries: FriendEntry[] = [];
       for (const f of merged.values()) {
         const friendUid = f.uid1 === uid ? f.uid2 : f.uid1;
-        try {
-          const snap = await getDoc(doc(db, 'users', friendUid));
-          if (snap.exists()) {
-            entries.push({
-              friendshipId: f.id,
-              status: f.status,
-              isIncomingRequest: f.status === 'pending' && f.requesterUid !== uid,
-              profile: snap.data() as UserProfile,
-            });
-          }
-        } catch (err) {
-          console.error(`Failed to load friend profile users/${friendUid}:`, err);
+        const friendProf = friendProfileCache.get(friendUid);
+        if (friendProf) {
+          entries.push({
+            friendshipId: f.id,
+            status: f.status,
+            isIncomingRequest: f.status === 'pending' && f.requesterUid !== uid,
+            profile: friendProf,
+          });
         }
       }
 
@@ -136,6 +218,48 @@ export function useTmoviesAuthAndFriends() {
         return a.profile.displayName.localeCompare(b.profile.displayName);
       });
       setFriends(entries);
+    };
+
+    const syncFriendListeners = () => {
+      const merged = new Map<string, FriendshipDoc>();
+      side1Map.forEach((v, k) => merged.set(k, v));
+      side2Map.forEach((v, k) => merged.set(k, v));
+
+      const neededUids = new Set<string>();
+      for (const f of merged.values()) {
+        neededUids.add(f.uid1 === uid ? f.uid2 : f.uid1);
+      }
+
+      // Unsubscribe stale listeners
+      for (const [fUid, unsub] of friendUnsubs.entries()) {
+        if (!neededUids.has(fUid)) {
+          unsub();
+          friendUnsubs.delete(fUid);
+          friendProfileCache.delete(fUid);
+        }
+      }
+
+      // Subscribe via real-time onSnapshot to new friends' user documents
+      for (const fUid of neededUids) {
+        if (friendUnsubs.has(fUid)) continue;
+        const unsub = onSnapshot(
+          doc(db, 'users', fUid),
+          (snap) => {
+            if (snap.exists()) {
+              friendProfileCache.set(fUid, snap.data() as UserProfile);
+            } else {
+              friendProfileCache.delete(fUid);
+            }
+            emitSortedFriends();
+          },
+          (err) => {
+            console.error(`Real-time friend listener failed for users/${fUid}:`, err);
+          }
+        );
+        friendUnsubs.set(fUid, unsub);
+      }
+
+      emitSortedFriends();
     };
 
     const q1 = query(collection(db, 'friendships'), where('uid1', '==', uid));
@@ -148,7 +272,7 @@ export function useTmoviesAuthAndFriends() {
         snap.docs.forEach((d) => {
           side1Map.set(d.id, { ...(d.data() as Omit<FriendshipDoc, 'id'>), id: d.id });
         });
-        void rebuildFriends();
+        syncFriendListeners();
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'friendships');
@@ -162,7 +286,7 @@ export function useTmoviesAuthAndFriends() {
         snap.docs.forEach((d) => {
           side2Map.set(d.id, { ...(d.data() as Omit<FriendshipDoc, 'id'>), id: d.id });
         });
-        void rebuildFriends();
+        syncFriendListeners();
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, 'friendships');
@@ -172,8 +296,61 @@ export function useTmoviesAuthAndFriends() {
     return () => {
       unsub1();
       unsub2();
+      for (const unsub of friendUnsubs.values()) {
+        unsub();
+      }
+      friendUnsubs.clear();
     };
-  }, [authReady, authUser, profile]);
+  }, [authReady, authUser, Boolean(profile)]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Real-time Firestore-derived FriendPresence map (online = isOnline && lastSeen within 60s)
+  const firestorePresenceMap = useMemo<Record<string, FriendPresence>>(() => {
+    const map: Record<string, FriendPresence> = {};
+    for (const f of friends) {
+      const online = isProfileOnline(f.profile, nowMs);
+      const roomCode = online && f.profile.currentRoomCode ? f.profile.currentRoomCode : null;
+      const rawSource = f.profile.watchingSource;
+      const watchingSource: FriendPresence['watchingSource'] =
+        rawSource === 'youtube' ||
+        rawSource === 'direct' ||
+        rawSource === 'web' ||
+        rawSource === 'screenshare'
+          ? rawSource
+          : roomCode
+            ? 'web'
+            : null;
+      map[f.profile.uid] = {
+        uid: f.profile.uid,
+        online,
+        roomCode,
+        roomPrivacy: f.profile.roomPrivacy || 'ask',
+        watchingTitle: online && f.profile.watchingTitle ? f.profile.watchingTitle : null,
+        watchingSource,
+        inPongMatch: false,
+        updatedAt: toTimestampMillis(f.profile.lastSeen) || nowMs,
+      };
+    }
+    return map;
+  }, [friends, nowMs]);
+
+  const updateUserRoomPresence = useCallback(
+    async (roomCode: string, watchingTitle: string, watchingSource: string) => {
+      if (!authUser || !hasProfileRef.current) return;
+      try {
+        await updateDoc(doc(db, 'users', authUser.uid), {
+          isOnline: true,
+          lastSeen: serverTimestamp(),
+          currentRoomCode: roomCode.slice(0, 16),
+          watchingTitle: watchingTitle.slice(0, 140),
+          watchingSource: watchingSource.slice(0, 24),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        console.error('Failed to update room presence:', err);
+      }
+    },
+    [authUser]
+  );
 
   const signInWithGoogle = useCallback(async () => {
     setAuthError(null);
@@ -186,8 +363,21 @@ export function useTmoviesAuthAndFriends() {
   }, []);
 
   const signOutUser = useCallback(async () => {
+    if (authUser && hasProfileRef.current) {
+      try {
+        await updateDoc(doc(db, 'users', authUser.uid), {
+          isOnline: false,
+          currentRoomCode: '',
+          watchingTitle: '',
+          watchingSource: '',
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Proceed with sign out even if offline
+      }
+    }
     await signOut(auth);
-  }, []);
+  }, [authUser]);
 
   const completeOnboarding = useCallback(
     async (input: {
@@ -230,6 +420,11 @@ export function useTmoviesAuthAndFriends() {
           roomPrivacy: 'ask',
           pingPongWins: 0,
           pingPongLosses: 0,
+          isOnline: true,
+          lastSeen: serverTimestamp(),
+          currentRoomCode: '',
+          watchingTitle: '',
+          watchingSource: '',
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -404,7 +599,6 @@ export function useTmoviesAuthAndFriends() {
           updatedAt: serverTimestamp(),
         });
 
-        // Record immutable match document for 1v1 human matches (only player1 writes to avoid duplicate docs)
         if (!input.isPracticeBot && input.player1Uid === authUser.uid) {
           const safeId = input.matchId.replace(/[^a-zA-Z0-9_-]/g, '_');
           await setDoc(doc(db, 'pingPongMatches', safeId), {
@@ -430,11 +624,13 @@ export function useTmoviesAuthAndFriends() {
     profile,
     profileLoaded,
     friends,
+    firestorePresenceMap,
     authError,
     signInWithGoogle,
     signOutUser,
     completeOnboarding,
     updateProfile,
+    updateUserRoomPresence,
     searchByUsername,
     sendFriendRequest,
     acceptFriendRequest,
