@@ -27,6 +27,7 @@ export interface YTNamespace {
       events?: {
         onReady?: (event: { target: YTPlayerInstance }) => void;
         onStateChange?: (event: { data: number; target: YTPlayerInstance }) => void;
+        onError?: (event: { data: number; target: YTPlayerInstance }) => void;
       };
     }
   ) => YTPlayerInstance;
@@ -98,7 +99,11 @@ export function loadYouTubeIframeAPI(): Promise<YTNamespace> {
 
     setTimeout(() => {
       clearInterval(poll);
-    }, 15000);
+      if (!window.YT || !window.YT.Player) {
+        ytApiPromise = null;
+        reject(new Error('YouTube Player API timed out. Try opening YouTube in a new tab and sharing your screen.'));
+      }
+    }, 10000);
   });
 
   return ytApiPromise;

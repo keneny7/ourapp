@@ -6,6 +6,8 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { Server } from 'socket.io';
+import extractHandler from './api/extract.ts';
+import proxyHandler from './api/proxy.ts';
 import type {
   BrowserState,
   ChatMessage,
@@ -517,6 +519,15 @@ async function startServer() {
     });
   });
 
+  // Stream extractor & HLS/MP4 CORS/Referer proxy (shared with Vercel /api/*.ts functions)
+  app.all('/api/extract', (req, res) => {
+    void extractHandler(req, res);
+  });
+
+  app.all('/api/proxy', (req, res) => {
+    void proxyHandler(req, res);
+  });
+
   // Room metadata preview
   app.get('/api/rooms/:code', (req, res) => {
     const code = String(req.params.code || '').trim().toUpperCase();
@@ -534,6 +545,130 @@ async function startServer() {
     });
   });
 
+  function formatDurationSec(seconds?: number): string {
+    if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return 'VIDEO';
+    const total = Math.floor(seconds);
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hrs > 0) {
+      return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+
+  async function fetchYouTubeFromPipedOrInvidious(q: string): Promise<YouTubeSearchResult[]> {
+    const pipedMirrors = [
+      'https://pipedapi.kavin.rocks',
+      'https://api.piped.private.coffee',
+    ];
+    for (const base of pipedMirrors) {
+      try {
+        const resp = await fetch(
+          `${base}/search?q=${encodeURIComponent(q)}&filter=videos`,
+          { signal: AbortSignal.timeout(4000) }
+        );
+        if (!resp.ok) continue;
+        const json = (await resp.json()) as {
+          items?: Array<{
+            url?: string;
+            title?: string;
+            uploaderName?: string;
+            duration?: number;
+            thumbnail?: string;
+            views?: number;
+          }>;
+        };
+        const items = Array.isArray(json.items) ? json.items : [];
+        const mapped: YouTubeSearchResult[] = [];
+        for (const item of items) {
+          const match = (item.url || '').match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+          const videoId = match ? match[1] : '';
+          if (!videoId) continue;
+          mapped.push({
+            videoId,
+            title: item.title || 'YouTube Video',
+            author: item.uploaderName || 'YouTube',
+            duration: formatDurationSec(item.duration),
+            thumbnail: item.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            views: item.views ? `${item.views.toLocaleString()} views` : '',
+          });
+          if (mapped.length >= 16) return mapped;
+        }
+        if (mapped.length > 0) return mapped;
+      } catch {
+        // try next mirror
+      }
+    }
+
+    const invidiousMirrors = [
+      'https://inv.nadeko.net',
+      'https://iv.datura.network',
+    ];
+    for (const base of invidiousMirrors) {
+      try {
+        const resp = await fetch(
+          `${base}/api/v1/search?q=${encodeURIComponent(q)}&type=video`,
+          { signal: AbortSignal.timeout(4000) }
+        );
+        if (!resp.ok) continue;
+        const arr = (await resp.json()) as Array<{
+          videoId?: string;
+          title?: string;
+          author?: string;
+          lengthSeconds?: number;
+          videoThumbnails?: Array<{ url?: string }>;
+          viewCountText?: string;
+        }>;
+        if (!Array.isArray(arr)) continue;
+        const mapped: YouTubeSearchResult[] = [];
+        for (const item of arr) {
+          if (!item.videoId) continue;
+          const thumb =
+            item.videoThumbnails?.[0]?.url ||
+            `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`;
+          mapped.push({
+            videoId: item.videoId,
+            title: item.title || 'YouTube Video',
+            author: item.author || 'YouTube',
+            duration: formatDurationSec(item.lengthSeconds),
+            thumbnail: thumb,
+            views: item.viewCountText || '',
+          });
+          if (mapped.length >= 16) return mapped;
+        }
+        if (mapped.length > 0) return mapped;
+      } catch {
+        // try next mirror
+      }
+    }
+
+    return [];
+  }
+
+  async function fetchYouTubeResultsWithFallback(q: string): Promise<YouTubeSearchResult[]> {
+    try {
+      const targetUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+      const response = await fetch(targetUrl, {
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+      });
+      if (response.ok) {
+        const html = await response.text();
+        const parsed = extractYouTubeResultsFromHtml(html);
+        if (parsed.length > 0) return parsed;
+      }
+    } catch {
+      // fall through to Piped / Invidious fallback
+    }
+
+    return fetchYouTubeFromPipedOrInvidious(q);
+  }
+
   // Real YouTube search endpoint
   app.get('/api/youtube/search', async (req, res) => {
     const q = String(req.query.q || '').trim();
@@ -543,22 +678,7 @@ async function startServer() {
     }
 
     try {
-      const targetUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
-      const response = await fetch(targetUrl, {
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-      });
-
-      if (!response.ok) {
-        res.status(502).json({ error: 'YouTube search request failed', results: [] });
-        return;
-      }
-
-      const html = await response.text();
-      const results = extractYouTubeResultsFromHtml(html);
+      const results = await fetchYouTubeResultsWithFallback(q);
       res.json({ results });
     } catch (err) {
       console.error('YouTube search error:', err);
@@ -569,6 +689,7 @@ async function startServer() {
   async function fetchWebSearchResults(q: string): Promise<WebSearchResult[]> {
     const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
     const response = await fetch(ddgUrl, {
+      signal: AbortSignal.timeout(5000),
       headers: {
         'User-Agent': DESKTOP_USER_AGENT,
         'Accept-Language': 'en-US,en;q=0.9',

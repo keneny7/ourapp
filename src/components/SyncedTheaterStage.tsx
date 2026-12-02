@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
-  AlertTriangle,
   Check,
   ExternalLink,
+  Film,
   Globe,
   Link2,
+  Loader2,
   Lock,
   Maximize2,
   MessageSquare,
@@ -30,13 +31,269 @@ import type {
   FirestoreTheaterRoom,
   TheaterSyncTab,
 } from '../types/tmovies';
+import type { WebSearchResult, YouTubeSearchResult } from '../types/watchparty';
 import {
+  buildProxiedStreamUrl,
+  extractYouTubeId,
   formatTimecode,
   isDirectVideoUrl,
   isHlsStreamUrl,
+  isProxyStreamUrl,
+  unwrapProxiedUrl,
 } from '../utils/mediaParser';
 import { loadYouTubeIframeAPI, type YTNamespace, type YTPlayerInstance } from '../utils/youtubeApi';
 import { LiveChatPanel } from './LiveChatPanel';
+
+function isBlockedEmbedHost(rawUrl: string): boolean {
+  try {
+    const h = new URL(rawUrl).hostname.toLowerCase();
+    return (
+      h === 'google.com' ||
+      h.endsWith('.google.com') ||
+      h === 'youtube.com' ||
+      h.endsWith('.youtube.com') ||
+      h === 'youtu.be'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function formatClientDuration(seconds?: number): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return 'VIDEO';
+  const total = Math.floor(seconds);
+  const hrs = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+interface DdgAbstractCard {
+  heading: string;
+  text: string;
+  url: string;
+  source: string;
+}
+
+async function fetchInvidiousSearch(baseUrl: string, q: string): Promise<YouTubeSearchResult[]> {
+  const resp = await fetch(
+    `${baseUrl}/api/v1/search?q=${encodeURIComponent(q)}&type=video`,
+    { signal: AbortSignal.timeout(4500) }
+  );
+  if (!resp.ok) throw new Error(`Invidious ${resp.status}`);
+  const arr = (await resp.json()) as Array<{
+    type?: string;
+    videoId?: string;
+    title?: string;
+    author?: string;
+    lengthSeconds?: number;
+    videoThumbnails?: Array<{ url?: string }>;
+    viewCountText?: string;
+  }>;
+  if (!Array.isArray(arr)) throw new Error('Invalid Invidious response');
+  const mapped: YouTubeSearchResult[] = [];
+  for (const item of arr) {
+    if (!item.videoId) continue;
+    mapped.push({
+      videoId: item.videoId,
+      title: item.title || 'YouTube Video',
+      author: item.author || 'YouTube',
+      duration: formatClientDuration(item.lengthSeconds),
+      thumbnail:
+        item.videoThumbnails?.[0]?.url ||
+        `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`,
+      views: item.viewCountText || '',
+    });
+    if (mapped.length >= 12) break;
+  }
+  if (mapped.length === 0) throw new Error('No Invidious videos');
+  return mapped;
+}
+
+async function fetchPipedSearch(baseUrl: string, q: string): Promise<YouTubeSearchResult[]> {
+  const resp = await fetch(
+    `${baseUrl}/search?q=${encodeURIComponent(q)}&filter=videos`,
+    { signal: AbortSignal.timeout(4500) }
+  );
+  if (!resp.ok) throw new Error(`Piped ${resp.status}`);
+  const data = (await resp.json()) as {
+    items?: Array<{
+      url?: string;
+      title?: string;
+      uploaderName?: string;
+      duration?: number;
+      thumbnail?: string;
+      views?: number;
+    }>;
+  };
+  const items = Array.isArray(data.items) ? data.items : [];
+  const mapped: YouTubeSearchResult[] = [];
+  for (const item of items) {
+    const m = (item.url || '').match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+    const videoId = m ? m[1] : '';
+    if (!videoId) continue;
+    mapped.push({
+      videoId,
+      title: item.title || 'YouTube Video',
+      author: item.uploaderName || 'YouTube',
+      duration: formatClientDuration(item.duration),
+      thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      views: item.views ? `${item.views.toLocaleString()} views` : '',
+    });
+    if (mapped.length >= 12) break;
+  }
+  if (mapped.length === 0) throw new Error('No Piped videos');
+  return mapped;
+}
+
+async function fetchClientSideVideos(q: string): Promise<YouTubeSearchResult[]> {
+  try {
+    return await Promise.any([
+      fetchInvidiousSearch('https://invidious.fdn.fr', q),
+      fetchPipedSearch('https://pipedapi.kavin.rocks', q),
+      fetchPipedSearch('https://api.piped.private.coffee', q),
+    ]);
+  } catch {
+    try {
+      const resp = await fetch(`/api/youtube/search?q=${encodeURIComponent(q)}`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) return [];
+      const data = (await resp.json()) as { results?: YouTubeSearchResult[] };
+      return Array.isArray(data.results) ? data.results.slice(0, 12) : [];
+    } catch {
+      return [];
+    }
+  }
+}
+
+async function fetchClientSideWebAndInfo(q: string): Promise<{
+  abstractCard: DdgAbstractCard | null;
+  webResults: WebSearchResult[];
+}> {
+  const wikiUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(
+    q
+  )}&limit=8&origin=*`;
+  const ddgUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(
+    q
+  )}&format=json&no_html=1`;
+
+  const [wikiOutcome, ddgOutcome] = await Promise.allSettled([
+    fetch(wikiUrl, { signal: AbortSignal.timeout(4500) }).then((r) =>
+      r.ok ? r.json() : null
+    ),
+    fetch(ddgUrl, { signal: AbortSignal.timeout(4500) }).then((r) =>
+      r.ok ? r.json() : null
+    ),
+  ]);
+
+  let abstractCard: DdgAbstractCard | null = null;
+  const collected: WebSearchResult[] = [];
+  const seenUrls = new Set<string>();
+
+  const pushUnique = (item: WebSearchResult) => {
+    if (!item.url || seenUrls.has(item.url)) return;
+    seenUrls.add(item.url);
+    collected.push(item);
+  };
+
+  if (ddgOutcome.status === 'fulfilled' && ddgOutcome.value) {
+    const ddg = ddgOutcome.value as {
+      Heading?: string;
+      AbstractText?: string;
+      AbstractURL?: string;
+      AbstractSource?: string;
+      Results?: Array<{ FirstURL?: string; Text?: string }>;
+      RelatedTopics?: Array<{
+        FirstURL?: string;
+        Text?: string;
+        Topics?: Array<{ FirstURL?: string; Text?: string }>;
+      }>;
+    };
+
+    if (ddg.AbstractText && ddg.AbstractURL) {
+      abstractCard = {
+        heading: ddg.Heading || q,
+        text: ddg.AbstractText,
+        url: ddg.AbstractURL,
+        source: ddg.AbstractSource || 'DuckDuckGo',
+      };
+    }
+
+    if (Array.isArray(ddg.Results)) {
+      for (const r of ddg.Results) {
+        if (!r.FirstURL || !r.Text) continue;
+        let host = r.FirstURL;
+        try {
+          host = new URL(r.FirstURL).hostname.replace(/^www\./, '');
+        } catch {
+          // ignore
+        }
+        pushUnique({
+          title: r.Text,
+          url: r.FirstURL,
+          snippet: 'DuckDuckGo Direct Link',
+          displayUrl: host,
+        });
+      }
+    }
+
+    if (Array.isArray(ddg.RelatedTopics)) {
+      const flatTopics: Array<{ FirstURL?: string; Text?: string }> = [];
+      for (const t of ddg.RelatedTopics) {
+        if (Array.isArray(t.Topics)) {
+          flatTopics.push(...t.Topics);
+        } else {
+          flatTopics.push(t);
+        }
+      }
+      for (const t of flatTopics.slice(0, 8)) {
+        if (!t.FirstURL || !t.Text) continue;
+        let host = 'duckduckgo.com';
+        try {
+          host = new URL(t.FirstURL).hostname.replace(/^www\./, '');
+        } catch {
+          // ignore
+        }
+        pushUnique({
+          title: t.Text.split(' - ')[0] || t.Text,
+          url: t.FirstURL,
+          snippet: t.Text,
+          displayUrl: host,
+        });
+      }
+    }
+  }
+
+  if (wikiOutcome.status === 'fulfilled' && Array.isArray(wikiOutcome.value)) {
+    const [, titles, descriptions, urls] = wikiOutcome.value as [
+      string,
+      string[]?,
+      string[]?,
+      string[]?,
+    ];
+    if (Array.isArray(titles) && Array.isArray(urls)) {
+      for (let i = 0; i < titles.length; i++) {
+        const title = titles[i];
+        const url = urls[i];
+        const desc = Array.isArray(descriptions) ? descriptions[i] || '' : '';
+        if (title && url) {
+          pushUnique({
+            title,
+            url,
+            snippet: desc || 'Wikipedia article',
+            displayUrl: 'en.wikipedia.org',
+          });
+        }
+      }
+    }
+  }
+
+  return { abstractCard, webResults: collected };
+}
 
 interface SyncedTheaterStageProps {
   room: FirestoreTheaterRoom;
@@ -104,12 +361,14 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
   const lastObservedDirectTimeRef = useRef<number>(0);
 
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const browserInputRef = useRef<HTMLInputElement | null>(null);
 
   const roomRef = useRef(room);
   roomRef.current = room;
 
   const [ytInput, setYtInput] = useState(room.youtubeUrl || '');
   const [ytError, setYtError] = useState<string | null>(null);
+  const [ytLoading, setYtLoading] = useState(false);
   const [ytCurrentTime, setYtCurrentTime] = useState(room.currentTime || 0);
   const [ytDuration, setYtDuration] = useState(0);
   const [scrubTime, setScrubTime] = useState<number | null>(null);
@@ -119,17 +378,26 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
   const [directDuration, setDirectDuration] = useState(0);
   const [directScrubTime, setDirectScrubTime] = useState<number | null>(null);
   const [directError, setDirectError] = useState<string | null>(null);
+  const [directBuffering, setDirectBuffering] = useState(false);
 
-  const [browserInput, setBrowserInput] = useState(room.browserUrl || '');
+  const [browserInput, setBrowserInput] = useState(unwrapProxiedUrl(room.browserUrl || ''));
   const [iframeRefreshKey, setIframeRefreshKey] = useState(0);
-  const [embedBlockedReason, setEmbedBlockedReason] = useState<string | null>(null);
-  const [bannerDismissed, setBannerDismissed] = useState(false);
   const [screenAudioBlocked, setScreenAudioBlocked] = useState(false);
 
   const [googleInput, setGoogleInput] = useState(room.searchQuery || '');
-  const [useDirectGoogle, setUseDirectGoogle] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [ytSearchResults, setYtSearchResults] = useState<YouTubeSearchResult[]>([]);
+  const [webSearchResults, setWebSearchResults] = useState<WebSearchResult[]>([]);
+  const [ddgAbstract, setDdgAbstract] = useState<DdgAbstractCard | null>(null);
+  const [selectedWebResult, setSelectedWebResult] = useState<WebSearchResult | null>(null);
+  const [showStreamPromptInput, setShowStreamPromptInput] = useState(false);
+  const [streamPromptInput, setStreamPromptInput] = useState('');
+  const [streamPromptError, setStreamPromptError] = useState<string | null>(null);
+
   const [pasteWatchInput, setPasteWatchInput] = useState('');
   const [pasteWatchError, setPasteWatchError] = useState<string | null>(null);
+  const [extractingWatchLink, setExtractingWatchLink] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
   const isHost = room.hostUid === myUid;
@@ -177,37 +445,42 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
     }
   }, [initialSearchQuery, onClearInitialSearch, onSyncGoogleSearch]);
 
-  // Listen to clicks inside our built-in Google Search frame and sync them to everyone in the room
-  useEffect(() => {
-    const onWindowMessage = (event: MessageEvent) => {
-      const data = event.data;
-      if (!data || data.source !== 'tmovies-browser') return;
-      if (!canControl) return;
-
-      if (data.type === 'navigate' && typeof data.payload?.url === 'string') {
-        const nextUrl = data.payload.url.trim();
-        if (!nextUrl) return;
-        try {
-          const parsed = new URL(nextUrl);
-          if (
-            (parsed.hostname === 'www.google.com' || parsed.hostname === 'google.com') &&
-            parsed.pathname === '/search'
-          ) {
-            const q = parsed.searchParams.get('q') || '';
-            setGoogleInput(q);
-            void onSyncGoogleSearch(q);
-            return;
-          }
-        } catch {
-          // fall through
-        }
-        void onLoadAnyLinkTogether(nextUrl, data.payload?.title);
+  const runInAppSearch = useCallback(async (rawQ: string) => {
+    const cleanQ = rawQ.trim() || 'movie trailers 2025';
+    setSearchLoading(true);
+    setSearchError(null);
+    try {
+      const [videos, webInfo] = await Promise.all([
+        fetchClientSideVideos(cleanQ),
+        fetchClientSideWebAndInfo(cleanQ),
+      ]);
+      setYtSearchResults(videos);
+      setWebSearchResults(webInfo.webResults);
+      setDdgAbstract(webInfo.abstractCard);
+      if (videos.length === 0 && webInfo.webResults.length === 0 && !webInfo.abstractCard) {
+        setSearchError(
+          'No results returned for this query. Try another search or click Search on Google (New Tab).'
+        );
       }
-    };
+    } catch {
+      setSearchError(
+        'Could not fetch search results right now. Use Search on Google (New Tab) or paste any link above.'
+      );
+    } finally {
+      setSearchLoading(false);
+    }
+  }, []);
 
-    window.addEventListener('message', onWindowMessage);
-    return () => window.removeEventListener('message', onWindowMessage);
-  }, [canControl, onLoadAnyLinkTogether, onSyncGoogleSearch]);
+  useEffect(() => {
+    setBrowserInput(unwrapProxiedUrl(room.browserUrl || ''));
+  }, [room.browserUrl]);
+
+  // Automatically fetch live in-app search results whenever the Search tab is active or room.searchQuery syncs
+  useEffect(() => {
+    if (room.activeTab !== 'search') return;
+    const activeQ = (room.searchQuery || '').trim() || 'movie trailers 2025';
+    void runInAppSearch(activeQ);
+  }, [room.activeTab, room.searchQuery, runInAppSearch]);
 
   // Attach local or remote WebRTC MediaStream to live screen share <video> with muted autoplay fallback
   useEffect(() => {
@@ -231,42 +504,11 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
     }
   }, [activeScreenStream, isSharingLocally]);
 
-  // Check whether the external browser site allows iframe embedding (X-Frame-Options / CSP / DNS)
-  useEffect(() => {
-    if (room.activeTab !== 'browser' || isDirectStream || !room.browserUrl) {
-      setEmbedBlockedReason(null);
-      setBannerDismissed(false);
-      return;
-    }
-
-    let cancelled = false;
-    setEmbedBlockedReason(null);
-    setBannerDismissed(false);
-
-    fetch(`/api/browser/check-embed?url=${encodeURIComponent(room.browserUrl)}`)
-      .then((res) => res.json())
-      .then((data: { embeddable?: boolean; reason?: string }) => {
-        if (cancelled) return;
-        if (data && data.embeddable === false) {
-          setEmbedBlockedReason(
-            data.reason ||
-              'This site refuses in-app iframe embedding. Open it in a browser tab and stream it live.'
-          );
-        }
-      })
-      .catch(() => {
-        // Silent fallback: keep frame active
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [iframeRefreshKey, isDirectStream, room.activeTab, room.browserUrl]);
-
   // Initialize Official YouTube IFrame Player API using an isolated host element so React DOM never breaks
   useEffect(() => {
     if (room.activeTab !== 'youtube') {
       ytReadyRef.current = false;
+      setYtLoading(false);
       loadedVideoIdRef.current = '';
       if (ytPlayerRef.current) {
         try {
@@ -280,6 +522,11 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
     }
 
     let cancelled = false;
+    setYtError(null);
+    setYtLoading(true);
+    const loadSafetyTimer = setTimeout(() => {
+      if (!cancelled) setYtLoading(false);
+    }, 5500);
 
     void loadYouTubeIframeAPI()
       .then((YT) => {
@@ -311,7 +558,10 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
           events: {
             onReady: (ev) => {
               if (cancelled) return;
+              clearTimeout(loadSafetyTimer);
               ytReadyRef.current = true;
+              setYtLoading(false);
+              setYtError(null);
               const curRoom = roomRef.current;
               const updatedMs =
                 curRoom.syncEpochMs || toTimestampMillis(curRoom.updatedAt) || Date.now();
@@ -333,6 +583,18 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
               setYtCurrentTime(target);
               lastObservedTimeRef.current = target;
             },
+            onError: (ev) => {
+              if (cancelled) return;
+              clearTimeout(loadSafetyTimer);
+              setYtLoading(false);
+              if (ev.data === 101 || ev.data === 150) {
+                setYtError('The uploader disabled embedding for this YouTube video. Open it on YouTube in a new tab and Share Screen.');
+              } else if (ev.data === 100) {
+                setYtError('This YouTube video was removed or marked private.');
+              } else {
+                setYtError('Could not play this YouTube video inside the player. Try another result or Share Screen.');
+              }
+            },
             onStateChange: (ev) => {
               if (cancelled || isRemoteSyncingRef.current) return;
               const curRoom = roomRef.current;
@@ -344,12 +606,14 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
               const safeTime = Number.isFinite(playerTime) ? playerTime : curRoom.currentTime;
 
               if (st === YT.PlayerState.PLAYING) {
+                setYtLoading(false);
                 const jumped = Math.abs(safeTime - lastObservedTimeRef.current) > 2.0;
                 if (!curRoom.isPlaying || jumped) {
                   lastObservedTimeRef.current = safeTime;
                   void onSyncYouTubePlayback(true, safeTime);
                 }
               } else if (st === YT.PlayerState.PAUSED) {
+                setYtLoading(false);
                 const jumped = Math.abs(safeTime - lastObservedTimeRef.current) > 2.0;
                 if (curRoom.isPlaying || jumped) {
                   lastObservedTimeRef.current = safeTime;
@@ -363,15 +627,19 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
         ytPlayerRef.current = player;
       })
       .catch((err) => {
+        clearTimeout(loadSafetyTimer);
         console.error('YouTube API init error:', err);
         if (!cancelled) {
+          setYtLoading(false);
           setYtError('Could not load YouTube Player API. Check network or ad blockers.');
         }
       });
 
     return () => {
       cancelled = true;
+      clearTimeout(loadSafetyTimer);
       ytReadyRef.current = false;
+      setYtLoading(false);
       loadedVideoIdRef.current = '';
       if (remoteLockTimerRef.current) clearTimeout(remoteLockTimerRef.current);
       if (ytPlayerRef.current) {
@@ -396,6 +664,7 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
       : room.currentTime;
 
     if (loadedVideoIdRef.current !== room.videoId && room.videoId) {
+      setYtError(null);
       beginRemoteSyncLock(1100);
       loadedVideoIdRef.current = room.videoId;
       lastAppliedEventIdRef.current = room.eventId || '';
@@ -497,13 +766,14 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
     return () => clearInterval(timer);
   }, [beginRemoteSyncLock, myUid, onSyncYouTubePlayback, room.activeTab, scrubTime]);
 
-  // Initialize Direct MP4 / WebM / HLS (.m3u8) <video> player
+  // Initialize Direct MP4 / WebM / HLS (.m3u8) <video> player with buffering timeout guard
   useEffect(() => {
     if (hlsInstanceRef.current) {
       hlsInstanceRef.current.destroy();
       hlsInstanceRef.current = null;
     }
     setDirectError(null);
+    setDirectBuffering(false);
 
     if (!isDirectStream || !directVideoRef.current || !room.browserUrl) {
       return;
@@ -512,8 +782,22 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
     const el = directVideoRef.current;
     const streamUrl = room.browserUrl;
     let hls: Hls | null = null;
+    let settled = false;
+    setDirectBuffering(true);
+
+    const streamTimeout = setTimeout(() => {
+      if (!settled) {
+        setDirectBuffering(false);
+        setDirectError(
+          'This video stream took too long to load (CORS or offline link).'
+        );
+      }
+    }, 15000);
 
     const applyInitialStreamSync = () => {
+      settled = true;
+      clearTimeout(streamTimeout);
+      setDirectBuffering(false);
       const curRoom = roomRef.current;
       const remoteUpdatedMs =
         curRoom.syncEpochMs || toTimestampMillis(curRoom.updatedAt) || Date.now();
@@ -538,7 +822,7 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
       if (Hls.isSupported()) {
         hls = new Hls({
           enableWorker: true,
-          lowLatencyMode: true,
+          lowLatencyMode: false,
         });
         hlsInstanceRef.current = hls;
         hls.loadSource(streamUrl);
@@ -548,6 +832,9 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
         });
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (data.fatal) {
+            settled = true;
+            clearTimeout(streamTimeout);
+            setDirectBuffering(false);
             setDirectError(
               'Could not play this .m3u8 HLS stream directly (CORS or offline stream). Open it in a browser tab and share that tab.'
             );
@@ -557,6 +844,9 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
         el.src = streamUrl;
         el.addEventListener('loadedmetadata', applyInitialStreamSync, { once: true });
       } else {
+        settled = true;
+        clearTimeout(streamTimeout);
+        setDirectBuffering(false);
         setDirectError('HLS (.m3u8) playback is not supported in this browser.');
       }
     } else {
@@ -565,6 +855,8 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
     }
 
     return () => {
+      settled = true;
+      clearTimeout(streamTimeout);
       if (hls) {
         hls.destroy();
         hlsInstanceRef.current = null;
@@ -744,34 +1036,91 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
     await onLoadBrowserUrl(raw);
   };
 
+  const handleExtractBrowserStream = async () => {
+    if (!canControl || extractingWatchLink) return;
+    const raw = (browserInput || unwrapProxiedUrl(room.browserUrl || '')).trim();
+    if (!raw) return;
+    setExtractingWatchLink(true);
+    try {
+      await onLoadAnyLinkTogether(raw);
+    } finally {
+      setExtractingWatchLink(false);
+    }
+  };
+
   const handleGoogleSearchSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canControl) return;
-    await onSyncGoogleSearch(googleInput);
+    const clean = googleInput.trim() || 'movie trailers 2025';
+    setSelectedWebResult(null);
+    if (canControl) {
+      await onSyncGoogleSearch(clean);
+    }
+    await runInAppSearch(clean);
   };
 
   const handlePasteWatchSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canControl) return;
+    if (!canControl || extractingWatchLink) return;
     setPasteWatchError(null);
-    const res = await onLoadAnyLinkTogether(pasteWatchInput);
-    if (!res.ok) {
-      setPasteWatchError(res.error || 'Could not load link.');
-    } else {
-      setPasteWatchInput('');
+    setExtractingWatchLink(true);
+    try {
+      const res = await onLoadAnyLinkTogether(pasteWatchInput);
+      if (!res.ok) {
+        setPasteWatchError(res.error || 'Could not load link.');
+      } else {
+        setPasteWatchInput('');
+      }
+    } finally {
+      setExtractingWatchLink(false);
     }
   };
 
-  const googleExternalUrl =
-    room.googleSearchUrl ||
-    `https://www.google.com/search?igu=1&q=${encodeURIComponent(
-      room.searchQuery || 'watch free movies online'
-    )}`;
+  const handleWebResultClick = (item: WebSearchResult) => {
+    const ytId = extractYouTubeId(item.url);
+    if (ytId) {
+      if (canControl) {
+        void onLoadYouTubeLink(item.url, item.title);
+      }
+      return;
+    }
+    if (isDirectVideoUrl(item.url)) {
+      if (canControl) {
+        void onLoadAnyLinkTogether(item.url, item.title);
+      }
+      return;
+    }
+    setSelectedWebResult(item);
+    setShowStreamPromptInput(false);
+    setStreamPromptInput('');
+    setStreamPromptError(null);
+  };
 
-  // Built-in Safe Google View uses our iframe-safe server search renderer unless the user explicitly toggles Direct Google
-  const googleFrameSrc = useDirectGoogle
-    ? googleExternalUrl
-    : `/api/browser/proxy?url=${encodeURIComponent(googleExternalUrl)}`;
+  const handleLoadPromptStreamSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStreamPromptError(null);
+    const trimmed = streamPromptInput.trim();
+    if (!trimmed) {
+      setStreamPromptError('Paste a direct .mp4, .webm, or .m3u8 stream link.');
+      return;
+    }
+    if (!isDirectVideoUrl(trimmed)) {
+      setStreamPromptError('Please enter a direct link ending in .mp4, .webm, or .m3u8.');
+      return;
+    }
+    const res = await onLoadAnyLinkTogether(trimmed, selectedWebResult?.title);
+    if (!res.ok) {
+      setStreamPromptError(res.error || 'Could not load direct stream.');
+    } else {
+      setSelectedWebResult(null);
+      setStreamPromptInput('');
+    }
+  };
+
+  const unwrappedBrowserUrl = unwrapProxiedUrl(room.browserUrl || '');
+  const safeBrowserExternalUrl =
+    unwrappedBrowserUrl && !isBlockedEmbedHost(unwrappedBrowserUrl)
+      ? unwrappedBrowserUrl
+      : 'https://archive.org/details/feature_films';
 
   const activeDisplayTime = isDirectStream
     ? directScrubTime !== null
@@ -942,7 +1291,7 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
               }`}
             >
               <Search className="w-3.5 h-3.5 shrink-0" />
-              <span>Google Search</span>
+              <span>Search</span>
             </button>
 
             <button
@@ -965,21 +1314,22 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
               onClick={() =>
                 isSharingLocally ? void onStopScreenShare() : void onStartScreenShare()
               }
-              className={`min-h-[38px] px-3.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+              title="Cast a browser tab if an internal video player blocks third-party cookies"
+              className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                 isSharingLocally
                   ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                  : 'bg-cyan-500 hover:bg-cyan-400 text-zinc-950'
+                  : 'bg-white/[0.07] hover:bg-white/[0.13] border border-white/[0.1] text-zinc-200'
               }`}
             >
               {isSharingLocally ? (
                 <>
                   <MonitorOff className="w-3.5 h-3.5 shrink-0" />
-                  <span>Stop Sharing</span>
+                  <span>Stop Cast</span>
                 </>
               ) : (
                 <>
-                  <MonitorUp className="w-3.5 h-3.5 shrink-0" />
-                  <span>Share Screen / Movie Tab</span>
+                  <MonitorUp className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
+                  <span>Cast Tab</span>
                 </>
               )}
             </button>
@@ -1123,9 +1473,19 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
             </form>
 
             {ytError && (
-              <p className="px-4 py-2 text-xs text-rose-300 bg-rose-500/10 border-b border-rose-500/20 shrink-0">
-                {ytError}
-              </p>
+              <div className="px-4 py-2.5 text-xs text-rose-200 bg-rose-500/15 border-b border-rose-500/25 flex items-center justify-between gap-3 flex-wrap shrink-0">
+                <span>{ytError}</span>
+                <a
+                  href={room.youtubeUrl || `https://www.youtube.com/watch?v=${room.videoId}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => void onStartScreenShare()}
+                  className="min-h-[34px] px-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-bold flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open on YouTube + Share Screen</span>
+                </a>
+              </div>
             )}
 
             <div
@@ -1134,15 +1494,23 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
               }`}
             >
               <div ref={ytMountRef} className="absolute inset-0 w-full h-full" />
+              {ytLoading && !ytError && (
+                <div className="absolute inset-0 pointer-events-none flex items-center justify-center bg-black/45">
+                  <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/75 border border-white/10 text-xs text-zinc-200">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FB7185]" />
+                    <span>Loading YouTube player...</span>
+                  </div>
+                </div>
+              )}
             </div>
 
             {renderSharedPlaybackBar()}
           </div>
         )}
 
-        {/* TAB 2: EMBEDDED GOOGLE SEARCH + PASTE LINK TO WATCH TOGETHER */}
+        {/* TAB 2: REAL IN-APP YOUTUBE & WEB SEARCH (NO GOOGLE/YOUTUBE IFRAME) */}
         {room.activeTab === 'search' && (
-          <div className="flex-1 min-h-0 flex flex-col">
+          <div className="relative flex-1 min-h-0 flex flex-col">
             <form
               onSubmit={handlePasteWatchSubmit}
               className="px-3 sm:px-4 py-2 bg-[#14141D] border-b border-white/[0.07] flex items-center gap-2 shrink-0"
@@ -1159,10 +1527,11 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
               </div>
               <button
                 type="submit"
-                disabled={!canControl}
-                className="min-h-[38px] px-3.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-zinc-950 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                disabled={!canControl || extractingWatchLink}
+                className="min-h-[38px] px-3.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-50 text-zinc-950 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                Watch Together
+                {extractingWatchLink && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{extractingWatchLink ? 'Extracting...' : 'Watch Together'}</span>
               </button>
             </form>
 
@@ -1172,108 +1541,409 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
               </p>
             )}
 
-            <div className="px-3 sm:px-4 py-2 bg-[#101017] border-b border-white/[0.07] flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
-              <form onSubmit={handleGoogleSearchSubmit} className="flex-1 min-w-0 flex items-center gap-1.5">
-                <div className="relative flex-1 min-w-0">
-                  <Search className="w-3.5 h-3.5 text-[#FB7185] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={googleInput}
-                    onChange={(e) => setGoogleInput(e.target.value)}
-                    placeholder="Search Google together (movies, trailers, streams)..."
-                    className="w-full min-h-[38px] pl-8 pr-3 rounded-lg bg-[#07070B] border border-white/[0.1] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E11D48]"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={!canControl}
-                  className="min-h-[38px] px-4 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            <div className="px-3 sm:px-4 py-2 bg-[#101017] border-b border-white/[0.07] space-y-2 shrink-0">
+              <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+                <form onSubmit={handleGoogleSearchSubmit} className="flex-1 min-w-0 flex items-center gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 text-[#FB7185] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={googleInput}
+                      onChange={(e) => setGoogleInput(e.target.value)}
+                      placeholder='Search videos, movies & topics (e.g. "youtube", Inception, trailer)...'
+                      className="w-full min-h-[38px] pl-8 pr-3 rounded-lg bg-[#07070B] border border-white/[0.1] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="min-h-[38px] px-4 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5"
+                  >
+                    {searchLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Search className="w-3.5 h-3.5" />
+                    )}
+                    <span>Search</span>
+                  </button>
+                </form>
+
+                <a
+                  href={`https://www.google.com/search?q=${encodeURIComponent(
+                    googleInput.trim() || room.searchQuery || 'watch free movies online'
+                  )}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[38px] px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.08] text-zinc-100 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
-                  Search
+                  <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
+                  <span>Search on Google (New Tab)</span>
+                </a>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {['youtube', 'movie trailers 2025', 'public domain movies', '4k music videos'].map(
+                    (preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setGoogleInput(preset);
+                          if (canControl) void onSyncGoogleSearch(preset);
+                          void runInAppSearch(preset);
+                        }}
+                        className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.07] text-[11px] text-zinc-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        {preset}
+                      </button>
+                    )
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!canControl}
+                    onClick={() => void onLoadBrowserUrl('https://mykadri.ai/', 'Mykadri.ai')}
+                    className="min-h-[36px] px-3.5 rounded-lg bg-[#E11D48]/15 hover:bg-[#E11D48]/25 disabled:opacity-50 border border-[#E11D48]/40 text-rose-200 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 text-[#FB7185]" />
+                    <span>Mykadri.ai</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canControl}
+                    onClick={() => void onLoadBrowserUrl('https://kinolab.cc/', 'Kinolab.cc')}
+                    className="min-h-[36px] px-3.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 border border-cyan-500/40 text-cyan-200 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Globe className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Kinolab.cc</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-[320px] overflow-y-auto bg-[#0A0A0F] p-3 sm:p-4 space-y-5">
+              {searchLoading && ytSearchResults.length === 0 && webSearchResults.length === 0 && !ddgAbstract && (
+                <div className="py-12 flex flex-col items-center justify-center gap-2 text-zinc-400">
+                  <Loader2 className="w-6 h-6 animate-spin text-[#FB7185]" />
+                  <p className="text-xs">Searching YouTube, Wikipedia &amp; DuckDuckGo...</p>
+                </div>
+              )}
+
+              {searchError && !searchLoading && (
+                <div className="rounded-xl bg-rose-500/10 border border-rose-500/25 p-3 text-xs text-rose-200">
+                  {searchError}
+                </div>
+              )}
+
+              {ytSearchResults.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                      <Youtube className="w-3.5 h-3.5 text-[#FB7185]" />
+                      <span>Videos — Tap to Sync in Theater</span>
+                    </h3>
+                    <span className="text-[11px] text-zinc-500">{ytSearchResults.length} found</span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {ytSearchResults.map((vid) => (
+                      <button
+                        key={vid.videoId}
+                        type="button"
+                        disabled={!canControl}
+                        onClick={() =>
+                          void onLoadYouTubeLink(
+                            `https://www.youtube.com/watch?v=${vid.videoId}`,
+                            vid.title
+                          )
+                        }
+                        className="text-left rounded-xl bg-[#13131B] hover:bg-[#191924] border border-white/[0.08] hover:border-[#E11D48]/50 p-2.5 flex gap-3 items-start transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <div className="relative w-28 aspect-video rounded-lg overflow-hidden bg-black shrink-0">
+                          <img
+                            src={vid.thumbnail}
+                            alt={vid.title}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              const img = e.currentTarget;
+                              const fallbackSrc = `https://i.ytimg.com/vi/${vid.videoId}/hqdefault.jpg`;
+                              if (img.src !== fallbackSrc) {
+                                img.src = fallbackSrc;
+                              }
+                            }}
+                            className="w-full h-full object-cover"
+                          />
+                          {vid.duration && (
+                            <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-mono text-white">
+                              {vid.duration}
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="text-xs font-semibold text-white line-clamp-2 leading-snug">
+                            {vid.title}
+                          </p>
+                          <p className="text-[11px] text-zinc-400 truncate">
+                            {vid.author}
+                            {vid.views ? ` · ${vid.views}` : ''}
+                          </p>
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#FB7185]">
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>Load in Synced YouTube</span>
+                          </span>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {ddgAbstract && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    handleWebResultClick({
+                      title: ddgAbstract.heading,
+                      url: ddgAbstract.url,
+                      snippet: ddgAbstract.text,
+                      displayUrl: ddgAbstract.source,
+                    })
+                  }
+                  className="w-full text-left rounded-xl bg-[#14141F] hover:bg-[#1A1A28] border border-cyan-500/25 p-3.5 space-y-1.5 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-400">
+                      Topic Summary · {ddgAbstract.source}
+                    </span>
+                    <ExternalLink className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  </div>
+                  <p className="text-sm font-semibold text-white">{ddgAbstract.heading}</p>
+                  <p className="text-xs text-zinc-300 leading-relaxed line-clamp-3">
+                    {ddgAbstract.text}
+                  </p>
                 </button>
-              </form>
+              )}
 
-              <button
-                type="button"
-                onClick={() => setUseDirectGoogle((v) => !v)}
-                className="min-h-[38px] px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                {useDirectGoogle ? 'Use Built-in Results' : 'Direct Google Frame'}
-              </button>
+              {webSearchResults.length > 0 && (
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
+                    <Globe className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Web &amp; Topic Results (Wikipedia + DuckDuckGo)</span>
+                  </h3>
 
-              <a
-                href={googleExternalUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[38px] px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-100 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
-              >
-                <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Open in New Tab</span>
-              </a>
+                  <div className="space-y-2">
+                    {webSearchResults.map((resItem, idx) => (
+                      <button
+                        key={`${resItem.url}_${idx}`}
+                        type="button"
+                        onClick={() => handleWebResultClick(resItem)}
+                        className="w-full text-left rounded-xl bg-[#121219] hover:bg-[#181822] border border-white/[0.07] hover:border-cyan-500/40 p-3 space-y-1 transition-colors cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-mono text-emerald-400 truncate">
+                            {resItem.displayUrl}
+                          </span>
+                          <ExternalLink className="w-3 h-3 text-zinc-500 shrink-0" />
+                        </div>
+                        <p className="text-sm font-semibold text-cyan-200 leading-snug">
+                          {resItem.title}
+                        </p>
+                        {resItem.snippet && (
+                          <p className="text-xs text-zinc-400 line-clamp-2">{resItem.snippet}</p>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
-            <div className="relative flex-1 min-h-[340px] lg:min-h-[380px] bg-[#101014]">
-              <iframe
-                key={googleFrameSrc}
-                src={googleFrameSrc}
-                title="Synced Google Search"
-                allow={IFRAME_ALLOW_PERMISSIONS}
-                referrerPolicy="no-referrer"
-                allowFullScreen
-                className="absolute inset-0 w-full h-full border-0"
-              />
-            </div>
+            {selectedWebResult && (
+              <div className="absolute inset-0 z-20 bg-[#09090B]/90 backdrop-blur-md flex items-center justify-center p-4">
+                <div className="max-w-md w-full rounded-2xl bg-[#14141D] border border-white/[0.12] p-5 space-y-4 shadow-2xl">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-mono text-emerald-400 truncate">
+                        {selectedWebResult.displayUrl}
+                      </p>
+                      <h3 className="text-sm font-semibold text-white mt-0.5 line-clamp-2">
+                        {selectedWebResult.title}
+                      </h3>
+                      <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                        {selectedWebResult.url}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedWebResult(null)}
+                      aria-label="Close prompt"
+                      className="min-h-[34px] min-w-[34px] rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <p className="text-xs text-zinc-300 leading-relaxed">
+                    Third-party sites block embedded frames and login cookies. Open the site cleanly in a browser tab and stream it here, or paste a direct video stream URL.
+                  </p>
+
+                  <div className="space-y-2.5">
+                    <a
+                      href={selectedWebResult.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => {
+                        setSelectedWebResult(null);
+                        void onStartScreenShare();
+                      }}
+                      className="min-h-[44px] w-full px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 text-xs font-bold flex items-center justify-center gap-2 whitespace-nowrap"
+                    >
+                      <MonitorUp className="w-4 h-4" />
+                      <span>Open in Browser Tab &amp; Share Screen</span>
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowStreamPromptInput((v) => !v)}
+                      className="min-h-[44px] w-full px-4 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.1] text-white text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                    >
+                      <Film className="w-4 h-4 text-[#FB7185]" />
+                      <span>Load Direct .mp4/.m3u8 Stream</span>
+                    </button>
+                  </div>
+
+                  {showStreamPromptInput && (
+                    <form onSubmit={handleLoadPromptStreamSubmit} className="space-y-2 pt-2 border-t border-white/[0.08]">
+                      <input
+                        type="url"
+                        value={streamPromptInput}
+                        onChange={(e) => setStreamPromptInput(e.target.value)}
+                        placeholder="https://example.com/movie.mp4 or stream.m3u8"
+                        className="w-full min-h-[40px] px-3 rounded-lg bg-[#07070B] border border-white/[0.12] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E11D48]"
+                      />
+                      {streamPromptError && (
+                        <p className="text-[11px] text-rose-300">{streamPromptError}</p>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={!canControl}
+                        className="min-h-[38px] w-full px-3 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Load Direct Stream in Theater
+                      </button>
+                    </form>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* TAB 3: WEB BROWSER / SYNCED DIRECT STREAM (.MP4 / .WEBM / .M3U8 HLS) */}
+        {/* TAB 3: WEB / STREAM (IN-APP IFRAME & DIRECT .MP4/.WEBM/.M3U8 STREAM) */}
         {room.activeTab === 'browser' && (
           <div className="flex-1 min-h-0 flex flex-col">
-            <div className="px-3 sm:px-4 py-2 bg-[#111118] border-b border-white/[0.07] flex items-center gap-2 flex-wrap sm:flex-nowrap shrink-0">
-              <button
-                type="button"
-                onClick={() => setIframeRefreshKey((k) => k + 1)}
-                aria-label="Reload page"
-                className="min-h-[38px] min-w-[38px] rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 flex items-center justify-center cursor-pointer shrink-0"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
-
-              <form onSubmit={handleBrowserSubmit} className="flex-1 min-w-0 flex items-center gap-1.5">
-                <div className="relative flex-1 min-w-0">
-                  <Globe className="w-3.5 h-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    value={browserInput}
-                    onChange={(e) => setBrowserInput(e.target.value)}
-                    placeholder="Enter domain (example.com), .mp4/.m3u8 stream, or Google keywords..."
-                    className="w-full min-h-[38px] pl-8 pr-3 rounded-lg bg-[#07070B] border border-white/[0.1] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E11D48]"
-                  />
-                </div>
+            <div className="px-3 sm:px-4 py-2 bg-[#111118] border-b border-white/[0.07] space-y-2 shrink-0">
+              <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
                 <button
-                  type="submit"
-                  disabled={!canControl}
-                  className="min-h-[38px] px-4 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-45 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  type="button"
+                  onClick={() => setIframeRefreshKey((k) => k + 1)}
+                  aria-label="Reload page or stream"
+                  className="min-h-[38px] min-w-[38px] rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 flex items-center justify-center cursor-pointer shrink-0"
                 >
-                  Go
+                  <RefreshCw className="w-3.5 h-3.5" />
                 </button>
-              </form>
 
-              <a
-                href={room.browserUrl || 'https://archive.org/details/feature_films'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[38px] px-3 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-zinc-100 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
-              >
-                <ExternalLink className="w-3.5 h-3.5 text-cyan-400" />
-                <span>Open Site in Browser Tab</span>
-              </a>
+                <form onSubmit={handleBrowserSubmit} className="flex-1 min-w-0 flex items-center gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Globe className="w-3.5 h-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      ref={browserInputRef}
+                      type="text"
+                      value={browserInput}
+                      onChange={(e) => setBrowserInput(e.target.value)}
+                      placeholder="Paste website URL or direct .mp4 / .m3u8 stream link..."
+                      className="w-full min-h-[38px] pl-8 pr-3 rounded-lg bg-[#07070B] border border-white/[0.1] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E11D48]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!canControl}
+                    className="min-h-[38px] px-4 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-45 text-white text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Go
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canControl || extractingWatchLink}
+                    onClick={() => void handleExtractBrowserStream()}
+                    title="Extract HLS/MP4 video stream from this movie page URL"
+                    className="min-h-[38px] px-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 disabled:opacity-45 text-zinc-950 text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {extractingWatchLink ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
+                    )}
+                    <span>{extractingWatchLink ? 'Extracting...' : 'Extract'}</span>
+                  </button>
+                </form>
+
+                <div className="grid grid-cols-2 gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={!canControl}
+                    onClick={() => void onLoadBrowserUrl('https://mykadri.ai/', 'Mykadri.ai')}
+                    className="min-h-[38px] px-3 rounded-lg bg-[#E11D48]/15 hover:bg-[#E11D48]/25 disabled:opacity-50 border border-[#E11D48]/40 text-rose-200 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 text-[#FB7185]" />
+                    <span>Mykadri.ai</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canControl}
+                    onClick={() => void onLoadBrowserUrl('https://kinolab.cc/', 'Kinolab.cc')}
+                    className="min-h-[38px] px-3 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 disabled:opacity-50 border border-cyan-500/40 text-cyan-200 text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Globe className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Kinolab.cc</span>
+                  </button>
+                </div>
+              </div>
             </div>
 
             {directError && isDirectStream && (
-              <p className="px-4 py-2 text-xs text-rose-300 bg-rose-500/10 border-b border-rose-500/20 shrink-0">
-                {directError}
-              </p>
+              <div className="px-4 py-2 text-xs text-rose-200 bg-rose-500/15 border-b border-rose-500/25 flex items-center justify-between gap-2 flex-wrap shrink-0">
+                <span>{directError}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  {!isProxyStreamUrl(room.browserUrl) && canControl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onLoadBrowserUrl(
+                          buildProxiedStreamUrl(room.browserUrl),
+                          room.title
+                        )
+                      }
+                      className="min-h-[32px] px-3 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] text-white font-bold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Retry via Proxy</span>
+                    </button>
+                  )}
+                  <a
+                    href={safeBrowserExternalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => void onStartScreenShare()}
+                    className="min-h-[32px] px-3 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-zinc-950 font-bold flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <MonitorUp className="w-3.5 h-3.5" />
+                    <span>Open in New Tab + Cast</span>
+                  </a>
+                </div>
+              </div>
             )}
 
             <div
@@ -1282,127 +1952,106 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
                   ? isFullscreen
                     ? 'flex-1 min-h-[240px]'
                     : 'aspect-video min-h-[220px] lg:max-h-[52dvh] shrink-0'
-                  : 'flex-1 min-h-[360px] lg:min-h-[420px]'
+                  : 'flex-1 min-h-[420px] lg:min-h-[480px]'
               }`}
             >
               {isDirectStream ? (
-                <video
-                  ref={directVideoRef}
-                  key={room.browserUrl}
-                  controls
-                  playsInline
-                  onPlay={() => {
-                    if (canControl && !directRemoteLockRef.current && directVideoRef.current) {
-                      void onSyncYouTubePlayback(true, directVideoRef.current.currentTime || 0);
-                    }
-                  }}
-                  onPause={() => {
-                    if (canControl && !directRemoteLockRef.current && directVideoRef.current) {
-                      void onSyncYouTubePlayback(false, directVideoRef.current.currentTime || 0);
-                    }
-                  }}
-                  onSeeked={() => {
-                    if (canControl && !directRemoteLockRef.current && directVideoRef.current) {
-                      void onSyncYouTubePlayback(
-                        !directVideoRef.current.paused,
-                        directVideoRef.current.currentTime || 0
-                      );
-                    }
-                  }}
-                  className="w-full h-full object-contain bg-black"
-                />
-              ) : (
                 <>
-                  <iframe
-                    key={`${room.browserUrl}_${iframeRefreshKey}`}
-                    src={room.browserUrl}
-                    title={room.title || 'Shared Theater Browser'}
-                    allow={IFRAME_ALLOW_PERMISSIONS}
-                    allowFullScreen
-                    referrerPolicy="no-referrer"
-                    onError={() =>
-                      setEmbedBlockedReason(
-                        'This website could not load inside an embedded frame. Open it in a normal browser tab and share that tab live.'
-                      )
-                    }
-                    className="absolute inset-0 w-full h-full border-0 bg-[#0d0d12]"
+                  <video
+                    ref={directVideoRef}
+                    key={room.browserUrl}
+                    controls
+                    playsInline
+                    onLoadedData={() => setDirectBuffering(false)}
+                    onCanPlay={() => setDirectBuffering(false)}
+                    onPlaying={() => setDirectBuffering(false)}
+                    onError={() => {
+                      setDirectBuffering(false);
+                      setDirectError(
+                        'Unable to play this video URL directly (CORS or unsupported stream).'
+                      );
+                    }}
+                    onPlay={() => {
+                      if (canControl && !directRemoteLockRef.current && directVideoRef.current) {
+                        void onSyncYouTubePlayback(true, directVideoRef.current.currentTime || 0);
+                      }
+                    }}
+                    onPause={() => {
+                      if (canControl && !directRemoteLockRef.current && directVideoRef.current) {
+                        void onSyncYouTubePlayback(false, directVideoRef.current.currentTime || 0);
+                      }
+                    }}
+                    onSeeked={() => {
+                      if (canControl && !directRemoteLockRef.current && directVideoRef.current) {
+                        void onSyncYouTubePlayback(
+                          !directVideoRef.current.paused,
+                          directVideoRef.current.currentTime || 0
+                        );
+                      }
+                    }}
+                    className="w-full h-full object-contain bg-black"
                   />
-
-                  {embedBlockedReason && !bannerDismissed && (
-                    <div className="absolute inset-0 z-10 bg-[#09090B]/92 backdrop-blur-md flex items-center justify-center p-5">
-                      <div className="max-w-md w-full rounded-2xl bg-[#13131A] border border-white/[0.1] p-6 space-y-4 shadow-2xl">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
-                              <AlertTriangle className="w-4 h-4 text-amber-400" />
-                            </div>
-                            <div>
-                              <h3 className="text-sm font-semibold text-white">
-                                Site Refused Embedded Frame
-                              </h3>
-                              <p className="text-xs text-zinc-400 mt-0.5 truncate max-w-[260px]">
-                                {room.browserUrl}
-                              </p>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setBannerDismissed(true)}
-                            aria-label="Show frame anyway"
-                            className="min-h-[34px] min-w-[34px] rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 flex items-center justify-center cursor-pointer"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </div>
-
-                        <p className="text-xs text-zinc-300 leading-relaxed">
-                          {embedBlockedReason}
-                        </p>
-
-                        <div className="grid grid-cols-1 gap-2.5">
-                          <a
-                            href={room.browserUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="min-h-[44px] px-4 rounded-xl bg-white/[0.1] hover:bg-white/[0.16] text-white text-xs font-semibold flex items-center justify-center gap-2 whitespace-nowrap"
-                          >
-                            <ExternalLink className="w-4 h-4 text-cyan-400" />
-                            <span>Open Site in Browser Tab</span>
-                          </a>
-
-                          <button
-                            type="button"
-                            onClick={() => void onStartScreenShare()}
-                            className="min-h-[44px] px-4 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-zinc-950 text-xs font-bold flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
-                          >
-                            <MonitorUp className="w-4 h-4" />
-                            <span>Stream That Tab Here (Share Screen)</span>
-                          </button>
-                        </div>
+                  {directBuffering && !directError && (
+                    <div className="absolute inset-0 pointer-events-none flex items-center justify-center bg-black/45">
+                      <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/75 border border-white/10 text-xs text-zinc-200">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+                        <span>Loading video stream...</span>
                       </div>
                     </div>
                   )}
                 </>
+              ) : room.browserUrl && !isBlockedEmbedHost(room.browserUrl) ? (
+                <iframe
+                  key={`${room.browserUrl}_${iframeRefreshKey}`}
+                  src={room.browserUrl}
+                  title={room.title || 'Shared Theater Browser'}
+                  allow={IFRAME_ALLOW_PERMISSIONS}
+                  allowFullScreen
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 w-full h-full border-0 bg-[#0d0d12]"
+                />
+              ) : (
+                <div className="absolute inset-0 bg-[#0A0A0F] flex items-center justify-center p-5">
+                  <div className="max-w-sm w-full rounded-2xl bg-[#13131A] border border-white/[0.1] p-5 text-center space-y-3">
+                    <Globe className="w-6 h-6 text-cyan-400 mx-auto" />
+                    <p className="text-xs text-zinc-300">
+                      {isBlockedEmbedHost(room.browserUrl || '')
+                        ? 'Google and YouTube links open in the dedicated Search and YouTube tabs.'
+                        : 'Select Mykadri.ai, Kinolab.cc, or enter any website URL above.'}
+                    </p>
+                    <div className="flex items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!canControl}
+                        onClick={() => void onLoadBrowserUrl('https://mykadri.ai/', 'Mykadri.ai')}
+                        className="min-h-[36px] px-3.5 rounded-lg bg-[#E11D48] hover:bg-[#BE123C] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        <span>Mykadri.ai</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canControl}
+                        onClick={() => void onLoadBrowserUrl('https://kinolab.cc/', 'Kinolab.cc')}
+                        className="min-h-[36px] px-3.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Globe className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Kinolab.cc</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
               )}
             </div>
 
             {isDirectStream ? (
               renderSharedPlaybackBar()
             ) : (
-              <div className="px-3 sm:px-4 py-2 bg-[#0D0D13] border-t border-white/[0.07] flex items-center justify-between gap-2 flex-wrap text-[11px] text-zinc-400 shrink-0">
-                <span className="truncate max-w-md">
-                  Synced URL: <span className="text-zinc-200 font-mono">{room.browserUrl}</span>
+              <div className="px-3 sm:px-4 py-1.5 bg-[#0D0D13] border-t border-white/[0.07] flex items-center justify-between gap-2 text-[11px] text-zinc-400 shrink-0">
+                <span className="truncate">
+                  Synced URL:{' '}
+                  <span className="text-zinc-200 font-mono">{unwrappedBrowserUrl}</span>
                 </span>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void onStartScreenShare()}
-                    className="min-h-[32px] px-2.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/30 text-cyan-200 font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                  >
-                    <MonitorUp className="w-3.5 h-3.5" />
-                    <span>Stream That Tab Here</span>
-                  </button>
-                </div>
               </div>
             )}
           </div>

@@ -39,11 +39,31 @@ export function extractYouTubeId(input: string): string | null {
   return null;
 }
 
+export function isProxyStreamUrl(urlStr: string): boolean {
+  const trimmed = urlStr.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed, 'http://localhost');
+    return parsed.pathname === '/api/proxy' && Boolean(parsed.searchParams.get('url'));
+  } catch {
+    return false;
+  }
+}
+
 export function isHlsStreamUrl(urlStr: string): boolean {
   const trimmed = urlStr.trim();
   if (!trimmed) return false;
   try {
-    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const url = trimmed.startsWith('/')
+      ? new URL(trimmed, 'http://localhost')
+      : new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    if (url.pathname === '/api/proxy') {
+      const format = (url.searchParams.get('format') || '').toLowerCase();
+      if (format === 'm3u8' || format === 'hls') return true;
+      if (format === 'mp4') return false;
+      const inner = url.searchParams.get('url');
+      return inner ? isHlsStreamUrl(inner) : false;
+    }
     return url.pathname.toLowerCase().endsWith('.m3u8');
   } catch {
     return /\.m3u8(\?.*)?$/i.test(trimmed);
@@ -54,7 +74,12 @@ export function isDirectVideoUrl(urlStr: string): boolean {
   const trimmed = urlStr.trim();
   if (!trimmed) return false;
   try {
-    const url = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const url = trimmed.startsWith('/')
+      ? new URL(trimmed, 'http://localhost')
+      : new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    if (url.pathname === '/api/proxy' && url.searchParams.get('url')) {
+      return true;
+    }
     const path = url.pathname.toLowerCase();
     return (
       path.endsWith('.mp4') ||
@@ -72,6 +97,7 @@ export function isDirectVideoUrl(urlStr: string): boolean {
 export function looksLikeUrl(input: string): boolean {
   const trimmed = input.trim();
   if (!trimmed || /\s/.test(trimmed)) return false;
+  if (isProxyStreamUrl(trimmed)) return true;
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
@@ -94,8 +120,90 @@ export function looksLikeUrl(input: string): boolean {
 export function normalizeExternalUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return 'https://archive.org/details/feature_films';
+  if (isProxyStreamUrl(trimmed)) return trimmed;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
+}
+
+export function buildProxiedStreamUrl(
+  streamUrl: string,
+  referer?: string,
+  isHlsHint?: boolean
+): string {
+  const params = new URLSearchParams();
+  params.set('url', streamUrl);
+  if (referer) {
+    params.set('referer', referer);
+  }
+  const hls = typeof isHlsHint === 'boolean' ? isHlsHint : isHlsStreamUrl(streamUrl);
+  params.set('format', hls ? 'm3u8' : 'mp4');
+  return `/api/proxy?${params.toString()}`;
+}
+
+export function unwrapProxiedUrl(rawUrl: string): string {
+  if (!isProxyStreamUrl(rawUrl)) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl, 'http://localhost');
+    return parsed.searchParams.get('referer') || parsed.searchParams.get('url') || rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+export async function extractStreamFromPageUrl(targetUrl: string): Promise<{
+  ok: boolean;
+  streamUrl?: string;
+  proxiedUrl?: string;
+  referer?: string;
+  isHls?: boolean;
+  title?: string;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`/api/extract?url=${encodeURIComponent(targetUrl)}`);
+    const data = (await res.json().catch(() => ({}))) as {
+      streamUrl?: string;
+      referer?: string;
+      isHls?: boolean;
+      title?: string;
+      error?: string;
+    };
+    if (!res.ok || !data.streamUrl) {
+      return { ok: false, error: data.error || 'No playable stream found on that page.' };
+    }
+    const isHls = typeof data.isHls === 'boolean' ? data.isHls : isHlsStreamUrl(data.streamUrl);
+    const proxiedUrl = buildProxiedStreamUrl(data.streamUrl, data.referer || targetUrl, isHls);
+    return {
+      ok: true,
+      streamUrl: data.streamUrl,
+      proxiedUrl,
+      referer: data.referer || targetUrl,
+      isHls,
+      title: data.title,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Stream extraction failed.',
+    };
+  }
+}
+
+export function getMoviePortalLabel(rawUrl: string): 'Mykadri.ai' | 'Kinolab.cc' | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const h = parsed.hostname.toLowerCase();
+    if (h === 'mykadri.ai' || h.endsWith('.mykadri.ai')) return 'Mykadri.ai';
+    if (h === 'kinolab.cc' || h.endsWith('.kinolab.cc')) return 'Kinolab.cc';
+    return null;
+  } catch {
+    const lower = trimmed.toLowerCase();
+    if (lower.includes('mykadri.ai')) return 'Mykadri.ai';
+    if (lower.includes('kinolab.cc')) return 'Kinolab.cc';
+    return null;
+  }
 }
 
 export function buildGoogleSearchIguUrl(rawQuery: string): string {

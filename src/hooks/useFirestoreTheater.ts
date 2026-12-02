@@ -26,10 +26,13 @@ import type {
 } from '../types/tmovies';
 import {
   buildGoogleSearchIguUrl,
+  extractStreamFromPageUrl,
   extractYouTubeId,
   isDirectVideoUrl,
+  isProxyStreamUrl,
   looksLikeUrl,
   normalizeExternalUrl,
+  unwrapProxiedUrl,
 } from '../utils/mediaParser';
 
 export { buildGoogleSearchIguUrl, normalizeExternalUrl };
@@ -671,10 +674,46 @@ export function useFirestoreTheater(
           title = `YouTube Video (${ytId})`;
           isPlaying = true;
         } else if (looksLikeUrl(raw)) {
-          activeTab = 'browser';
-          browserUrl = normalizeExternalUrl(raw);
-          title = browserUrl.replace(/^https?:\/\/(www\.)?/, '').slice(0, 80);
-          isPlaying = isDirectVideoUrl(browserUrl);
+          const candidateUrl = normalizeExternalUrl(raw);
+          let isRawBlockedHost = false;
+          let extractedQ = '';
+          try {
+            const parsed = new URL(candidateUrl);
+            const h = parsed.hostname.toLowerCase();
+            if (
+              h === 'google.com' ||
+              h.endsWith('.google.com') ||
+              h === 'youtube.com' ||
+              h.endsWith('.youtube.com') ||
+              h === 'youtu.be'
+            ) {
+              isRawBlockedHost = true;
+              extractedQ = parsed.searchParams.get('q') || parsed.searchParams.get('search_query') || 'youtube';
+            }
+          } catch {
+            // ignore
+          }
+          if (isRawBlockedHost) {
+            activeTab = 'search';
+            searchQuery = extractedQ.slice(0, 300);
+            googleSearchUrl = buildGoogleSearchIguUrl(searchQuery);
+            title = `Search: ${searchQuery.slice(0, 80)}`;
+            setPendingSearchQuery(searchQuery);
+          } else {
+            activeTab = 'browser';
+            browserUrl = candidateUrl;
+            title = unwrapProxiedUrl(browserUrl).replace(/^https?:\/\/(www\.)?/, '').slice(0, 80);
+            isPlaying = isDirectVideoUrl(browserUrl);
+
+            if (!isPlaying && !isProxyStreamUrl(candidateUrl)) {
+              const extracted = await extractStreamFromPageUrl(candidateUrl);
+              if (extracted.ok && extracted.proxiedUrl) {
+                browserUrl = extracted.proxiedUrl;
+                title = (extracted.title || title).slice(0, 80);
+                isPlaying = true;
+              }
+            }
+          }
         } else {
           activeTab = 'search';
           searchQuery = raw.slice(0, 300);
@@ -938,7 +977,26 @@ export function useFirestoreTheater(
       }
 
       const normalized = normalizeExternalUrl(trimmed);
-      const title = (customTitle || normalized.replace(/^https?:\/\/(www\.)?/, '')).slice(0, 140);
+      try {
+        const parsed = new URL(normalized);
+        const host = parsed.hostname.toLowerCase();
+        if (
+          host === 'google.com' ||
+          host.endsWith('.google.com') ||
+          host === 'youtube.com' ||
+          host.endsWith('.youtube.com') ||
+          host === 'youtu.be'
+        ) {
+          const q = parsed.searchParams.get('q') || parsed.searchParams.get('search_query') || 'youtube';
+          await syncGoogleSearch(q);
+          return;
+        }
+      } catch {
+        // ignore URL parse failure
+      }
+
+      const cleanSource = unwrapProxiedUrl(normalized);
+      const title = (customTitle || cleanSource.replace(/^https?:\/\/(www\.)?/, '')).slice(0, 140);
       await updateRoomFields({
         activeTab: 'browser',
         browserUrl: normalized,
@@ -960,10 +1018,49 @@ export function useFirestoreTheater(
       if (ytId) {
         return loadYouTubeLink(trimmed, customTitle);
       }
-      await loadBrowserUrl(trimmed, customTitle);
+
+      if (!looksLikeUrl(trimmed)) {
+        await syncGoogleSearch(trimmed);
+        return { ok: true };
+      }
+
+      const normalized = normalizeExternalUrl(trimmed);
+      if (isDirectVideoUrl(normalized) || isProxyStreamUrl(normalized)) {
+        await loadBrowserUrl(normalized, customTitle);
+        return { ok: true };
+      }
+
+      try {
+        const parsed = new URL(normalized);
+        const host = parsed.hostname.toLowerCase();
+        if (
+          host === 'google.com' ||
+          host.endsWith('.google.com') ||
+          host === 'youtube.com' ||
+          host.endsWith('.youtube.com') ||
+          host === 'youtu.be'
+        ) {
+          const q = parsed.searchParams.get('q') || parsed.searchParams.get('search_query') || 'youtube';
+          await syncGoogleSearch(q);
+          return { ok: true };
+        }
+      } catch {
+        // continue to stream extraction
+      }
+
+      const extracted = await extractStreamFromPageUrl(normalized);
+      if (extracted.ok && extracted.proxiedUrl) {
+        await loadBrowserUrl(
+          extracted.proxiedUrl,
+          customTitle || extracted.title || normalized.replace(/^https?:\/\/(www\.)?/, '')
+        );
+        return { ok: true };
+      }
+
+      await loadBrowserUrl(normalized, customTitle);
       return { ok: true };
     },
-    [loadBrowserUrl, loadYouTubeLink]
+    [loadBrowserUrl, loadYouTubeLink, syncGoogleSearch]
   );
 
   const toggleControlMode = useCallback(async () => {
