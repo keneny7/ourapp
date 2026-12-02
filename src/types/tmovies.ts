@@ -175,6 +175,60 @@ export interface WebRTCIceCandidateDoc {
   createdAt?: unknown;
 }
 
+export interface VideoCallParticipantDoc {
+  kind: 'participant';
+  uid: string;
+  roomCode: string;
+  displayName: string;
+  avatarColor: string;
+  photoUrl: string;
+  camEnabled: boolean;
+  micEnabled: boolean;
+  sessionNonce: string;
+  joinedAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface VideoCallSignalDoc {
+  kind: 'signal';
+  id: string;
+  roomCode: string;
+  callerUid: string;
+  calleeUid: string;
+  sessionNonce: string;
+  offerSdp: string;
+  offerType: 'offer';
+  answerSdp: string;
+  answerType: '' | 'answer';
+  status: 'offering' | 'answered' | 'ended';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface VideoCallCandidateDoc {
+  id: string;
+  roomCode: string;
+  signalId: string;
+  callerUid: string;
+  calleeUid: string;
+  senderUid: string;
+  role: 'offer' | 'answer';
+  candidate: string;
+  sdpMid: string;
+  sdpMLineIndex: number;
+  createdAt?: unknown;
+}
+
+export interface RemoteCallFeed {
+  uid: string;
+  displayName: string;
+  avatarColor: string;
+  photoUrl: string;
+  camEnabled: boolean;
+  micEnabled: boolean;
+  stream: MediaStream | null;
+}
+
 export interface FirestoreTheaterMessage {
   id: string;
   roomCode: string;

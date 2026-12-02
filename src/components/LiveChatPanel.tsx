@@ -11,6 +11,7 @@ interface LiveChatPanelProps {
   onSendMessage: (text: string) => void;
   onSendReaction: (emoji: string) => void;
   translucent?: boolean;
+  topSlot?: React.ReactNode;
 }
 
 function formatMessageTime(ts: number): string {
@@ -28,6 +29,7 @@ export const LiveChatPanel: React.FC<LiveChatPanelProps> = ({
   onSendMessage,
   onSendReaction,
   translucent = false,
+  topSlot,
 }) => {
   const [draft, setDraft] = useState('');
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -49,6 +51,8 @@ export const LiveChatPanel: React.FC<LiveChatPanelProps> = ({
         translucent ? 'bg-black/75 backdrop-blur-xl' : 'bg-[#0C0C11]'
       }`}
     >
+      {topSlot}
+
       {/* Active Viewers Header */}
       <div className="px-4 py-3 border-b border-white/[0.07] shrink-0 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2 min-w-0 overflow-x-auto">

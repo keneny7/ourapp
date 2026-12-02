@@ -7,6 +7,7 @@
 4. A `PingPongMatch` at `/pingPongMatches/{matchId}` is immutable after creation (`update` and `delete` denied), can only be created by one of the two players (`player1Uid` or `player2Uid`), and requires `winnerUid` to be one of the two players.
 5. A `TheaterRoom` at `/rooms/{roomCode}` restricts playback/search/browser updates to either room host or any member when `controlMode == 'shared'`, enforces `updatedBy == request.auth.uid` and `updatedAt == request.time`, and restricts screen-share takeover to room members starting/stopping their own stream.
 6. A `WebRTCSignal` at `/rooms/{roomCode}/signals/{signalId}` and its `/candidates/{candidateId}` subcollection can only be created/read/updated by the two peers (`sharerUid`, `viewerUid`) who belong to the parent room.
+7. A `VideoCall` participant (`peer_{uid}`) or signal (`call_{callerUid}_{calleeUid}`) document at `/rooms/{roomCode}/videoCall/{docId}` and its `/candidates/{candidateId}` subcollection restricts writes to verified room members and strictly confines signaling updates/deletes to the two participating peers (`callerUid`, `calleeUid`).
 
 ## 2. Adversarial Payloads (Dirty Dozen)
 1. **Unauthenticated profile read**: Unauthenticated `get /users/abc` -> `PERMISSION_DENIED`.
@@ -22,4 +23,4 @@
 11. **Fake match winner**: User C creates `/pingPongMatches/m1` between A and B -> `PERMISSION_DENIED`.
 12. **Match tampering**: Player 1 updates `player1Score` on an existing `/pingPongMatches/m1` -> `PERMISSION_DENIED`.
 13. **WebRTC signal hijack**: Non-participant User C reads or overwrites SDP answer on `/rooms/TM1234/signals/a_b_1` -> `PERMISSION_DENIED`.
-
+14. **Video call spoofing**: User C tries to create `/rooms/TM1234/videoCall/peer_userA` or overwrite `/rooms/TM1234/videoCall/call_userA_userB` -> `PERMISSION_DENIED`.

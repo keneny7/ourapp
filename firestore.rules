@@ -317,6 +317,135 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidVideoCallParticipant(data, roomCode, docId) {
+      return data.keys().hasAll([
+          'kind',
+          'uid',
+          'roomCode',
+          'displayName',
+          'avatarColor',
+          'photoUrl',
+          'camEnabled',
+          'micEnabled',
+          'sessionNonce',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'kind',
+          'uid',
+          'roomCode',
+          'displayName',
+          'avatarColor',
+          'photoUrl',
+          'camEnabled',
+          'micEnabled',
+          'sessionNonce',
+          'joinedAt',
+          'updatedAt'
+        ])
+        && data.kind == 'participant'
+        && isValidId(data.uid)
+        && docId == ('peer_' + data.uid)
+        && data.roomCode == roomCode
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 40
+        && data.avatarColor is string && data.avatarColor.size() == 7 && data.avatarColor.matches('^#[0-9A-Fa-f]{6}$')
+        && data.photoUrl is string && data.photoUrl.size() <= 250000
+        && data.camEnabled is bool
+        && data.micEnabled is bool
+        && data.sessionNonce is string && data.sessionNonce.size() >= 1 && data.sessionNonce.size() <= 140
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVideoCallSignal(data, roomCode, docId) {
+      return data.keys().hasAll([
+          'kind',
+          'id',
+          'roomCode',
+          'callerUid',
+          'calleeUid',
+          'sessionNonce',
+          'offerSdp',
+          'offerType',
+          'answerSdp',
+          'answerType',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'kind',
+          'id',
+          'roomCode',
+          'callerUid',
+          'calleeUid',
+          'sessionNonce',
+          'offerSdp',
+          'offerType',
+          'answerSdp',
+          'answerType',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.kind == 'signal'
+        && data.id == docId
+        && data.roomCode == roomCode
+        && isValidId(data.callerUid)
+        && isValidId(data.calleeUid)
+        && data.callerUid < data.calleeUid
+        && docId == ('call_' + data.callerUid + '_' + data.calleeUid)
+        && data.sessionNonce is string && data.sessionNonce.size() >= 1 && data.sessionNonce.size() <= 140
+        && data.offerSdp is string && data.offerSdp.size() <= 20000
+        && data.offerType == 'offer'
+        && data.answerSdp is string && data.answerSdp.size() <= 20000
+        && (data.answerType == '' || data.answerType == 'answer')
+        && (data.status == 'offering' || data.status == 'answered' || data.status == 'ended')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVideoCallCandidate(data, roomCode, signalId, candidateId) {
+      return data.keys().hasAll([
+          'id',
+          'roomCode',
+          'signalId',
+          'callerUid',
+          'calleeUid',
+          'senderUid',
+          'role',
+          'candidate',
+          'sdpMid',
+          'sdpMLineIndex',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'roomCode',
+          'signalId',
+          'callerUid',
+          'calleeUid',
+          'senderUid',
+          'role',
+          'candidate',
+          'sdpMid',
+          'sdpMLineIndex',
+          'createdAt'
+        ])
+        && data.id == candidateId
+        && data.roomCode == roomCode
+        && data.signalId == signalId
+        && isValidId(data.callerUid)
+        && isValidId(data.calleeUid)
+        && isValidId(data.senderUid)
+        && (data.role == 'offer' || data.role == 'answer')
+        && data.candidate is string && data.candidate.size() <= 2000
+        && data.sdpMid is string && data.sdpMid.size() <= 128
+        && data.sdpMLineIndex is int && data.sdpMLineIndex >= 0
+        && data.createdAt is timestamp;
+    }
+
     function isValidPongRoom(data, matchCode) {
       return data.keys().hasAll([
           'code',
@@ -823,6 +952,135 @@ service cloud.firestore {
             && isValidId(signalId)
             && isValidId(candidateId)
             && (existing().sharerUid == request.auth.uid || existing().viewerUid == request.auth.uid);
+        }
+      }
+
+      match /videoCall/{docId} {
+        allow get: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(docId)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && (
+            (resource == null && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids))
+            || (resource != null && resource.data.kind == 'participant' && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids))
+            || (resource != null && resource.data.kind == 'signal' && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid))
+          );
+
+        allow list: if isSignedIn()
+          && resource.data.roomCode == roomCode
+          && (
+            (resource.data.kind == 'participant' && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids))
+            || (resource.data.kind == 'signal' && (resource.data.callerUid == request.auth.uid || resource.data.calleeUid == request.auth.uid))
+          );
+
+        allow create: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(docId)
+          && exists(/databases/$(database)/documents/rooms/$(roomCode))
+          && (request.auth.uid in get(/databases/$(database)/documents/rooms/$(roomCode)).data.memberUids)
+          && incoming().updatedAt == request.time
+          && (
+            (
+              isValidVideoCallParticipant(incoming(), roomCode, docId)
+              && incoming().uid == request.auth.uid
+              && incoming().joinedAt == request.time
+            )
+            ||
+            (
+              isValidVideoCallSignal(incoming(), roomCode, docId)
+              && incoming().callerUid == request.auth.uid
+              && incoming().status == 'offering'
+              && incoming().createdAt == request.time
+            )
+          );
+
+        allow update: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(docId)
+          && incoming().updatedAt == request.time
+          && (
+            (
+              existing().kind == 'participant'
+              && existing().uid == request.auth.uid
+              && isValidVideoCallParticipant(incoming(), roomCode, docId)
+              && incoming().uid == existing().uid
+              && incoming().roomCode == existing().roomCode
+              && incoming().joinedAt == existing().joinedAt
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarColor', 'photoUrl', 'camEnabled', 'micEnabled', 'sessionNonce', 'updatedAt'])
+            )
+            ||
+            (
+              existing().kind == 'signal'
+              && isValidVideoCallSignal(incoming(), roomCode, docId)
+              && incoming().id == existing().id
+              && incoming().roomCode == existing().roomCode
+              && incoming().callerUid == existing().callerUid
+              && incoming().calleeUid == existing().calleeUid
+              && incoming().createdAt == existing().createdAt
+              && (
+                (
+                  existing().calleeUid == request.auth.uid
+                  && existing().status == 'offering'
+                  && incoming().status == 'answered'
+                  && incoming().sessionNonce == existing().sessionNonce
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['answerSdp', 'answerType', 'status', 'updatedAt'])
+                )
+                ||
+                (
+                  existing().callerUid == request.auth.uid
+                  && incoming().status == 'offering'
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['offerSdp', 'offerType', 'answerSdp', 'answerType', 'status', 'sessionNonce', 'updatedAt'])
+                )
+                ||
+                (
+                  (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid)
+                  && incoming().status == 'ended'
+                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+                )
+              )
+            )
+          );
+
+        allow delete: if isSignedIn()
+          && isValidRoomCode(roomCode)
+          && isValidId(docId)
+          && (
+            (existing().kind == 'participant' && existing().uid == request.auth.uid)
+            || (existing().kind == 'signal' && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid))
+          );
+
+        match /candidates/{candidateId} {
+          allow get: if isSignedIn()
+            && isValidRoomCode(roomCode)
+            && isValidId(docId)
+            && isValidId(candidateId)
+            && (
+              get(/databases/$(database)/documents/rooms/$(roomCode)/videoCall/$(docId)).data.callerUid == request.auth.uid
+              || get(/databases/$(database)/documents/rooms/$(roomCode)/videoCall/$(docId)).data.calleeUid == request.auth.uid
+            );
+
+          allow list: if isSignedIn()
+            && resource.data.roomCode == roomCode
+            && (resource.data.callerUid == request.auth.uid || resource.data.calleeUid == request.auth.uid);
+
+          allow create: if isSignedIn()
+            && isValidRoomCode(roomCode)
+            && isValidId(docId)
+            && isValidId(candidateId)
+            && isValidVideoCallCandidate(incoming(), roomCode, docId, candidateId)
+            && incoming().senderUid == request.auth.uid
+            && (incoming().senderUid == incoming().callerUid || incoming().senderUid == incoming().calleeUid)
+            && incoming().createdAt == request.time
+            && exists(/databases/$(database)/documents/rooms/$(roomCode)/videoCall/$(docId))
+            && get(/databases/$(database)/documents/rooms/$(roomCode)/videoCall/$(docId)).data.callerUid == incoming().callerUid
+            && get(/databases/$(database)/documents/rooms/$(roomCode)/videoCall/$(docId)).data.calleeUid == incoming().calleeUid;
+
+          allow update: if false;
+          allow delete: if isSignedIn()
+            && isValidRoomCode(roomCode)
+            && isValidId(docId)
+            && isValidId(candidateId)
+            && (existing().callerUid == request.auth.uid || existing().calleeUid == request.auth.uid);
         }
       }
     }

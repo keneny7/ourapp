@@ -10,10 +10,13 @@ import {
   Lock,
   Maximize2,
   MessageSquare,
+  Mic,
+  MicOff,
   Minimize2,
   MonitorOff,
   MonitorUp,
   Pause,
+  PhoneOff,
   Play,
   Radio,
   RefreshCw,
@@ -21,6 +24,8 @@ import {
   RotateCw,
   Search,
   Users,
+  Video,
+  VideoOff,
   Volume2,
   X,
   Youtube,
@@ -29,6 +34,7 @@ import { toTimestampMillis } from '../hooks/useTmoviesAuthAndFriends';
 import type {
   FirestoreTheaterMessage,
   FirestoreTheaterRoom,
+  RemoteCallFeed,
   TheaterSyncTab,
 } from '../types/tmovies';
 import type { WebSearchResult, YouTubeSearchResult } from '../types/watchparty';
@@ -43,6 +49,7 @@ import {
 } from '../utils/mediaParser';
 import { loadYouTubeIframeAPI, type YTNamespace, type YTPlayerInstance } from '../utils/youtubeApi';
 import { LiveChatPanel } from './LiveChatPanel';
+import { VideoCallWindows } from './VideoCallWindows';
 
 function isBlockedEmbedHost(rawUrl: string): boolean {
   try {
@@ -299,6 +306,8 @@ interface SyncedTheaterStageProps {
   room: FirestoreTheaterRoom;
   messages: FirestoreTheaterMessage[];
   myUid: string;
+  myDisplayName: string;
+  myAvatarColor: string;
   initialSearchQuery?: string;
   onClearInitialSearch?: () => void;
   isFullscreen: boolean;
@@ -316,6 +325,19 @@ interface SyncedTheaterStageProps {
   onLoadAnyLinkTogether: (rawInput: string, title?: string) => Promise<{ ok: boolean; error?: string }>;
   onToggleControlMode: () => Promise<void>;
   onSendMessage: (text: string) => Promise<void>;
+  isInCall: boolean;
+  isJoiningCall: boolean;
+  localCallStream: MediaStream | null;
+  camEnabled: boolean;
+  micEnabled: boolean;
+  remoteFeeds: RemoteCallFeed[];
+  callParticipantCount: number;
+  callError: string | null;
+  onClearCallError: () => void;
+  onJoinVideoCall: () => Promise<void>;
+  onLeaveVideoCall: () => Promise<void>;
+  onToggleCam: () => Promise<void>;
+  onToggleMic: () => Promise<void>;
 }
 
 const IFRAME_ALLOW_PERMISSIONS =
@@ -325,6 +347,8 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
   room,
   messages,
   myUid,
+  myDisplayName,
+  myAvatarColor,
   initialSearchQuery,
   onClearInitialSearch,
   isFullscreen,
@@ -342,6 +366,19 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
   onLoadAnyLinkTogether,
   onToggleControlMode,
   onSendMessage,
+  isInCall,
+  isJoiningCall,
+  localCallStream,
+  camEnabled,
+  micEnabled,
+  remoteFeeds,
+  callParticipantCount,
+  callError,
+  onClearCallError,
+  onJoinVideoCall,
+  onLeaveVideoCall,
+  onToggleCam,
+  onToggleMic,
 }) => {
   const ytMountRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
@@ -399,6 +436,18 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
   const [pasteWatchError, setPasteWatchError] = useState<string | null>(null);
   const [extractingWatchLink, setExtractingWatchLink] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const sync = () => setIsDesktopViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
 
   const isHost = room.hostUid === myUid;
   const canControl = room.controlMode === 'shared' || isHost;
@@ -1308,7 +1357,76 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+            {!isInCall ? (
+              <button
+                type="button"
+                disabled={isJoiningCall}
+                onClick={() => void onJoinVideoCall()}
+                title="Join 2-way live Camera & Mic video call"
+                className="min-h-[34px] px-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 disabled:opacity-60 text-emerald-200 text-[11px] font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <Video className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                <span>{isJoiningCall ? 'Joining...' : 'Join Video / Cam'}</span>
+                {callParticipantCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-emerald-500 text-zinc-950 text-[10px] font-bold tabular-nums">
+                    {callParticipantCount}
+                  </span>
+                )}
+              </button>
+            ) : (
+              <div className="flex items-center gap-1 bg-[#14141D] border border-white/[0.1] rounded-lg p-0.5">
+                <button
+                  type="button"
+                  onClick={() => void onToggleCam()}
+                  title={camEnabled ? 'Turn Camera Off' : 'Turn Camera On'}
+                  aria-label={camEnabled ? 'Turn Camera Off' : 'Turn Camera On'}
+                  className={`min-h-[30px] px-2 rounded-md text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                    camEnabled
+                      ? 'bg-white/[0.08] hover:bg-white/[0.15] text-zinc-100'
+                      : 'bg-rose-600/85 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  {camEnabled ? (
+                    <Video className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <VideoOff className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">{camEnabled ? 'Cam On' : 'Cam Off'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void onToggleMic()}
+                  title={micEnabled ? 'Mute Microphone' : 'Unmute Microphone'}
+                  aria-label={micEnabled ? 'Mute Microphone' : 'Unmute Microphone'}
+                  className={`min-h-[30px] px-2 rounded-md text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors ${
+                    micEnabled
+                      ? 'bg-white/[0.08] hover:bg-white/[0.15] text-zinc-100'
+                      : 'bg-rose-600/85 hover:bg-rose-500 text-white'
+                  }`}
+                >
+                  {micEnabled ? (
+                    <Mic className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <MicOff className="w-3.5 h-3.5" />
+                  )}
+                  <span className="hidden sm:inline">{micEnabled ? 'Mic On' : 'Muted'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void onLeaveVideoCall()}
+                  title="Leave Video Call"
+                  aria-label="Leave Video Call"
+                  className="min-h-[30px] px-2 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  <PhoneOff className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Leave</span>
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() =>
@@ -1380,6 +1498,21 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Video Call Feedback */}
+        {callError && (
+          <div className="px-4 py-2 bg-rose-500/15 border-b border-rose-500/30 text-xs text-rose-200 flex items-center justify-between gap-2 shrink-0">
+            <span>{callError}</span>
+            <button
+              type="button"
+              onClick={onClearCallError}
+              aria-label="Dismiss video call error"
+              className="text-rose-200 hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Screen Share Feedback or Live WebRTC Broadcast Stage */}
         {screenShareError && (
@@ -2058,7 +2191,7 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
         )}
       </section>
 
-      {/* Right / Bottom Live Chat Panel */}
+      {/* Right / Bottom Live Chat Panel + Top Video Windows (Desktop Sidebar) */}
       {!isFullscreen ? (
         <section className="min-h-[320px] lg:min-h-0 flex-1 flex flex-col">
           <LiveChatPanel
@@ -2067,6 +2200,25 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
             mySocketId={myUid}
             onSendMessage={(txt) => void onSendMessage(txt)}
             onSendReaction={(emoji) => void onSendMessage(emoji)}
+            topSlot={
+              isDesktopViewport ? (
+                <VideoCallWindows
+                  variant="sidebar"
+                  isInCall={isInCall}
+                  isJoiningCall={isJoiningCall}
+                  localStream={localCallStream}
+                  localName={myDisplayName}
+                  localColor={myAvatarColor}
+                  camEnabled={camEnabled}
+                  micEnabled={micEnabled}
+                  remoteFeeds={remoteFeeds}
+                  onJoinCall={onJoinVideoCall}
+                  onLeaveCall={onLeaveVideoCall}
+                  onToggleCam={onToggleCam}
+                  onToggleMic={onToggleMic}
+                />
+              ) : null
+            }
           />
         </section>
       ) : (
@@ -2082,6 +2234,25 @@ export const SyncedTheaterStage: React.FC<SyncedTheaterStageProps> = ({
             />
           </aside>
         )
+      )}
+
+      {/* Mobile & Fullscreen Collapsible Floating Mini-Overlay */}
+      {(!isDesktopViewport || isFullscreen) && (
+        <VideoCallWindows
+          variant="floating"
+          isInCall={isInCall}
+          isJoiningCall={isJoiningCall}
+          localStream={localCallStream}
+          localName={myDisplayName}
+          localColor={myAvatarColor}
+          camEnabled={camEnabled}
+          micEnabled={micEnabled}
+          remoteFeeds={remoteFeeds}
+          onJoinCall={onJoinVideoCall}
+          onLeaveCall={onLeaveVideoCall}
+          onToggleCam={onToggleCam}
+          onToggleMic={onToggleMic}
+        />
       )}
     </div>
   );

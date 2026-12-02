@@ -10,6 +10,7 @@ import { ProfileTab } from './components/ProfileTab';
 import { TheaterTab } from './components/TheaterTab';
 import { useFirestorePingPong } from './hooks/useFirestorePingPong';
 import { useFirestoreTheater } from './hooks/useFirestoreTheater';
+import { useFirestoreVideoCall } from './hooks/useFirestoreVideoCall';
 import { useTmoviesAuthAndFriends } from './hooks/useTmoviesAuthAndFriends';
 import type { AppTab, RoomPrivacy } from './types/tmovies';
 import { triggerHaptic } from './utils/imageUpload';
@@ -74,6 +75,22 @@ export default function App() {
     updateUserRoomPresence,
     () => setActiveTab('theater')
   );
+
+  const {
+    isInCall,
+    isJoiningCall,
+    localCallStream,
+    camEnabled,
+    micEnabled,
+    remoteFeeds,
+    callParticipantCount,
+    callError,
+    clearCallError,
+    joinVideoCall,
+    leaveVideoCall,
+    toggleCam,
+    toggleMic,
+  } = useFirestoreVideoCall(room?.code || null, profile);
 
   const {
     activeMatch,
@@ -251,7 +268,10 @@ export default function App() {
               return createInviteRoom(initialInput);
             }}
             onJoinCode={(code: string) => joinRoomByCode(code)}
-            onLeaveRoom={leaveRoom}
+            onLeaveRoom={async () => {
+              await leaveVideoCall();
+              await leaveRoom();
+            }}
             onSwitchTab={switchTheaterTab}
             onLoadYouTubeLink={loadYouTubeLink}
             onSyncYouTubePlayback={syncYouTubePlayback}
@@ -262,6 +282,19 @@ export default function App() {
             onSendMessage={sendRoomMessage}
             onTogglePrivacy={handleTogglePrivacy}
             onGoToFriends={() => setActiveTab('friends')}
+            isInCall={isInCall}
+            isJoiningCall={isJoiningCall}
+            localCallStream={localCallStream}
+            camEnabled={camEnabled}
+            micEnabled={micEnabled}
+            remoteFeeds={remoteFeeds}
+            callParticipantCount={callParticipantCount}
+            callError={callError}
+            onClearCallError={clearCallError}
+            onJoinVideoCall={joinVideoCall}
+            onLeaveVideoCall={leaveVideoCall}
+            onToggleCam={toggleCam}
+            onToggleMic={toggleMic}
           />
         )}
 
@@ -311,6 +344,7 @@ export default function App() {
               void handleTogglePrivacy(next);
             }}
             onSignOut={async () => {
+              await leaveVideoCall();
               await leaveRoom();
               await signOutUser();
             }}

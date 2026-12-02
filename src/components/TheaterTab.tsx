@@ -15,6 +15,7 @@ import {
 import type {
   FirestoreTheaterMessage,
   FirestoreTheaterRoom,
+  RemoteCallFeed,
   RoomPrivacy,
   TheaterSyncTab,
   UserProfile,
@@ -50,6 +51,19 @@ interface TheaterTabProps {
   onSendMessage: (text: string) => Promise<void>;
   onTogglePrivacy: (next: RoomPrivacy) => void;
   onGoToFriends: () => void;
+  isInCall: boolean;
+  isJoiningCall: boolean;
+  localCallStream: MediaStream | null;
+  camEnabled: boolean;
+  micEnabled: boolean;
+  remoteFeeds: RemoteCallFeed[];
+  callParticipantCount: number;
+  callError: string | null;
+  onClearCallError: () => void;
+  onJoinVideoCall: () => Promise<void>;
+  onLeaveVideoCall: () => Promise<void>;
+  onToggleCam: () => Promise<void>;
+  onToggleMic: () => Promise<void>;
 }
 
 export const TheaterTab: React.FC<TheaterTabProps> = ({
@@ -79,6 +93,19 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
   onSendMessage,
   onTogglePrivacy,
   onGoToFriends,
+  isInCall,
+  isJoiningCall,
+  localCallStream,
+  camEnabled,
+  micEnabled,
+  remoteFeeds,
+  callParticipantCount,
+  callError,
+  onClearCallError,
+  onJoinVideoCall,
+  onLeaveVideoCall,
+  onToggleCam,
+  onToggleMic,
 }) => {
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [mediaInput, setMediaInput] = useState('');
@@ -322,11 +349,13 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
         </div>
       </div>
 
-      {/* 3-Tab Real-Time Synced Theater + Live Screen Share + Live Chat */}
+      {/* 3-Tab Real-Time Synced Theater + Live Screen Share + Live Video Call + Live Chat */}
       <SyncedTheaterStage
         room={room}
         messages={messages}
         myUid={profile.uid}
+        myDisplayName={profile.displayName}
+        myAvatarColor={profile.avatarColor}
         initialSearchQuery={initialSearchQuery}
         onClearInitialSearch={onClearInitialSearch}
         isFullscreen={isFullscreen}
@@ -344,6 +373,19 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
         onLoadAnyLinkTogether={onLoadAnyLinkTogether}
         onToggleControlMode={onToggleControlMode}
         onSendMessage={onSendMessage}
+        isInCall={isInCall}
+        isJoiningCall={isJoiningCall}
+        localCallStream={localCallStream}
+        camEnabled={camEnabled}
+        micEnabled={micEnabled}
+        remoteFeeds={remoteFeeds}
+        callParticipantCount={callParticipantCount}
+        callError={callError}
+        onClearCallError={onClearCallError}
+        onJoinVideoCall={onJoinVideoCall}
+        onLeaveVideoCall={onLeaveVideoCall}
+        onToggleCam={onToggleCam}
+        onToggleMic={onToggleMic}
       />
 
       {showInviteModal && (
