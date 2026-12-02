@@ -1,0 +1,43 @@
+{
+  "expo": {
+    "name": "Tmovies",
+    "slug": "tmovies-social-cinema",
+    "version": "1.0.0",
+    "orientation": "default",
+    "scheme": "tmovies",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#09090B",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.tmovies.app",
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Upload a custom profile photo for your Tmovies avatar.",
+        "NSMicrophoneUsageDescription": "Optional audio access during screen sharing."
+      }
+    },
+    "android": {
+      "package": "com.tmovies.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#09090B"
+      },
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "data": [{ "scheme": "tmovies" }],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
+      ]
+    },
+    "plugins": [
+      [
+        "expo-screen-orientation",
+        { "initialOrientation": "DEFAULT" }
+      ],
+      [
+        "expo-image-picker",
+        { "photosPermission": "Allow Tmovies to set your custom profile avatar." }
+      ]
+    ]
+  }
+}

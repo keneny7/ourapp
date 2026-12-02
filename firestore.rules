@@ -1,0 +1,249 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidUsername(handle) {
+      return handle is string && handle.size() >= 3 && handle.size() <= 20 && handle.matches('^[a-z0-9_]+$');
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'username',
+          'displayName',
+          'photoUrl',
+          'avatarColor',
+          'roomPrivacy',
+          'pingPongWins',
+          'pingPongLosses',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'username',
+          'displayName',
+          'photoUrl',
+          'avatarColor',
+          'roomPrivacy',
+          'pingPongWins',
+          'pingPongLosses',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid == userId
+        && isValidUsername(data.username)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 40
+        && data.photoUrl is string
+        && data.photoUrl.size() <= 250000
+        && data.avatarColor is string
+        && data.avatarColor.size() == 7
+        && data.avatarColor.matches('^#[0-9A-Fa-f]{6}$')
+        && (data.roomPrivacy == 'ask' || data.roomPrivacy == 'open')
+        && data.pingPongWins is int
+        && data.pingPongWins >= 0
+        && data.pingPongLosses is int
+        && data.pingPongLosses >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUsernameClaim(data, username) {
+      return data.keys().hasAll(['uid', 'username', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'username', 'createdAt'])
+        && isValidUsername(username)
+        && data.username == username
+        && isValidId(data.uid)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFriendship(data, pairId) {
+      return data.keys().hasAll([
+          'uid1',
+          'uid2',
+          'requesterUid',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid1',
+          'uid2',
+          'requesterUid',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid1)
+        && isValidId(data.uid2)
+        && data.uid1 < data.uid2
+        && pairId == (data.uid1 + '_' + data.uid2)
+        && (data.requesterUid == data.uid1 || data.requesterUid == data.uid2)
+        && (data.status == 'pending' || data.status == 'accepted')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPingPongMatch(data) {
+      return data.keys().hasAll([
+          'player1Uid',
+          'player2Uid',
+          'winnerUid',
+          'player1Score',
+          'player2Score',
+          'theme',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'player1Uid',
+          'player2Uid',
+          'winnerUid',
+          'player1Score',
+          'player2Score',
+          'theme',
+          'createdAt'
+        ])
+        && isValidId(data.player1Uid)
+        && isValidId(data.player2Uid)
+        && data.player1Uid != data.player2Uid
+        && (data.winnerUid == data.player1Uid || data.winnerUid == data.player2Uid)
+        && data.player1Score is int
+        && data.player1Score >= 0
+        && data.player1Score <= 99
+        && data.player2Score is int
+        && data.player2Score >= 0
+        && data.player2Score <= 99
+        && data.theme is string
+        && data.theme.size() >= 1
+        && data.theme.size() <= 32
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserProfile(incoming(), userId)
+        && incoming().pingPongWins == 0
+        && incoming().pingPongLosses == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && userId == request.auth.uid
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'avatarColor', 'roomPrivacy', 'username', 'updatedAt']))
+          ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['pingPongWins', 'pingPongLosses', 'updatedAt'])
+            && (
+              (incoming().pingPongWins == existing().pingPongWins + 1 && incoming().pingPongLosses == existing().pingPongLosses)
+              ||
+              (incoming().pingPongLosses == existing().pingPongLosses + 1 && incoming().pingPongWins == existing().pingPongWins)
+            )
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /usernames/{username} {
+      allow get: if isSignedIn() && isValidUsername(username);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidUsernameClaim(incoming(), username)
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidUsername(username) && existing().uid == request.auth.uid;
+    }
+
+    match /friendships/{pairId} {
+      allow get: if isSignedIn()
+        && isValidId(pairId)
+        && (existing().uid1 == request.auth.uid || existing().uid2 == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (resource.data.uid1 == request.auth.uid || resource.data.uid2 == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(pairId)
+        && isValidFriendship(incoming(), pairId)
+        && incoming().requesterUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().uid1))
+        && exists(/databases/$(database)/documents/users/$(incoming().uid2));
+
+      allow update: if isSignedIn()
+        && isValidId(pairId)
+        && isValidFriendship(incoming(), pairId)
+        && (existing().uid1 == request.auth.uid || existing().uid2 == request.auth.uid)
+        && incoming().uid1 == existing().uid1
+        && incoming().uid2 == existing().uid2
+        && incoming().requesterUid == existing().requesterUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status == 'pending'
+        && incoming().status == 'accepted'
+        && request.auth.uid != existing().requesterUid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+
+      allow delete: if isSignedIn()
+        && isValidId(pairId)
+        && (existing().uid1 == request.auth.uid || existing().uid2 == request.auth.uid);
+    }
+
+    match /pingPongMatches/{matchId} {
+      allow get: if isSignedIn()
+        && isValidId(matchId)
+        && (existing().player1Uid == request.auth.uid || existing().player2Uid == request.auth.uid);
+
+      allow list: if isSignedIn()
+        && (resource.data.player1Uid == request.auth.uid || resource.data.player2Uid == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(matchId)
+        && isValidPingPongMatch(incoming())
+        && (incoming().player1Uid == request.auth.uid || incoming().player2Uid == request.auth.uid)
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

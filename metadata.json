@@ -1,0 +1,8 @@
+{
+  "name": "Tmovies",
+  "description": "Luxury dark-mode social cinema and 1v1 Ping-Pong mobile & web platform for watching videos together in real time with permanent friends.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
