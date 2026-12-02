@@ -12,6 +12,7 @@ import { useTmoviesAuthAndFriends } from './hooks/useTmoviesAuthAndFriends';
 import { useWatchPartySocket } from './hooks/useWatchPartySocket';
 import type { AppTab, RoomPrivacy } from './types/tmovies';
 import { triggerHaptic } from './utils/imageUpload';
+import { looksLikeUrl, parseMediaUrl } from './utils/mediaParser';
 
 export default function App() {
   const {
@@ -254,12 +255,26 @@ export default function App() {
             latestRemoteCommand={latestRemoteCommand}
             isFullscreen={isFullscreen}
             onToggleFullscreen={handleToggleFullscreen}
-            onCreateRoom={async () => {
+            onCreateRoom={async (initialMediaInput?: string) => {
               triggerHaptic(12);
-              await createRoom({
+              const res = await createRoom({
                 name: profile.displayName,
                 avatarColor: profile.avatarColor,
               });
+              if (!res.ok) return res;
+
+              const raw = (initialMediaInput || '').trim();
+              if (raw) {
+                if (looksLikeUrl(raw)) {
+                  changeMedia(parseMediaUrl(raw));
+                } else {
+                  navigateBrowser(
+                    `https://www.google.com/search?q=${encodeURIComponent(raw)}`,
+                    `Google: ${raw}`
+                  );
+                }
+              }
+              return res;
             }}
             onJoinCode={(code) =>
               joinRoom(code, {

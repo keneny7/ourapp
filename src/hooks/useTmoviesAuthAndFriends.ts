@@ -37,6 +37,21 @@ export function sanitizeUsername(raw: string): string {
     .slice(0, 20);
 }
 
+export function extractFirestoreErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    try {
+      const parsed = JSON.parse(err.message) as { error?: string; operationType?: string; path?: string };
+      if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+        return parsed.error;
+      }
+    } catch {
+      // Not JSON-encoded FirestoreErrorInfo; use raw message
+    }
+    return err.message || 'Unexpected Firestore error.';
+  }
+  return typeof err === 'string' && err.trim() ? err : 'Unexpected Firestore error.';
+}
+
 export function useTmoviesAuthAndFriends() {
   const [authReady, setAuthReady] = useState(false);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -112,7 +127,7 @@ export function useTmoviesAuthAndFriends() {
             });
           }
         } catch (err) {
-          handleFirestoreError(err, OperationType.GET, `users/${friendUid}`);
+          console.error(`Failed to load friend profile users/${friendUid}:`, err);
         }
       }
 
@@ -295,7 +310,7 @@ export function useTmoviesAuthAndFriends() {
       try {
         const claimSnap = await getDoc(doc(db, 'usernames', clean));
         if (!claimSnap.exists()) {
-          return { user: null, error: `No user found with @${clean}.` };
+          return { user: null, error: `User @${clean} not found` };
         }
         const targetUid = claimSnap.data()?.uid as string;
         if (targetUid === authUser.uid) {
@@ -303,7 +318,7 @@ export function useTmoviesAuthAndFriends() {
         }
         const userSnap = await getDoc(doc(db, 'users', targetUid));
         if (!userSnap.exists()) {
-          return { user: null, error: `Profile for @${clean} is unavailable.` };
+          return { user: null, error: `User @${clean} not found` };
         }
         return { user: userSnap.data() as UserProfile };
       } catch (err) {
@@ -330,8 +345,8 @@ export function useTmoviesAuthAndFriends() {
             ok: false,
             error:
               st === 'accepted'
-                ? 'Already in your permanent friends list.'
-                : 'A friend request is already pending.',
+                ? 'Already friends!'
+                : 'Friend request already pending.',
           };
         }
 

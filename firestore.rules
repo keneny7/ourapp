@@ -194,7 +194,10 @@ service cloud.firestore {
     match /friendships/{pairId} {
       allow get: if isSignedIn()
         && isValidId(pairId)
-        && (existing().uid1 == request.auth.uid || existing().uid2 == request.auth.uid);
+        && (
+          (resource == null && (request.auth.uid in pairId.split('_')))
+          || (resource != null && (existing().uid1 == request.auth.uid || existing().uid2 == request.auth.uid))
+        );
 
       allow list: if isSignedIn()
         && (resource.data.uid1 == request.auth.uid || resource.data.uid2 == request.auth.uid);

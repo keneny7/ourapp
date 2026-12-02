@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Clapperboard, Lock, LogOut, Play, Share2, Unlock, Users } from 'lucide-react';
+import { Clapperboard, Link2, Loader2, Lock, LogOut, Play, Share2, Unlock, Users } from 'lucide-react';
 import type {
   BrowserClickPayload,
   BrowserScrollPayload,
@@ -32,7 +32,7 @@ interface TheaterTabProps {
   latestRemoteCommand: RemoteCommandPayload | null;
   isFullscreen: boolean;
   onToggleFullscreen: () => void;
-  onCreateRoom: () => Promise<void>;
+  onCreateRoom: (initialMediaInput?: string) => Promise<{ ok: boolean; error?: string }>;
   onJoinCode: (code: string) => Promise<{ ok: boolean; error?: string }>;
   onLeaveRoom: () => void;
   onSyncPlayback: (isPlaying: boolean, currentTime: number, playbackRate?: number) => void;
@@ -103,8 +103,30 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
 }) => {
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [showSourcesModal, setShowSourcesModal] = useState(false);
+  const [soloMediaInput, setSoloMediaInput] = useState('');
+  const [startingSolo, setStartingSolo] = useState(false);
+  const [soloError, setSoloError] = useState<string | null>(null);
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [joinError, setJoinError] = useState<string | null>(null);
+
+  const handleOpenSoloTheater = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (startingSolo) return;
+    setSoloError(null);
+    setStartingSolo(true);
+    try {
+      const res = await onCreateRoom(soloMediaInput);
+      if (!res.ok) {
+        setSoloError(res.error || 'Could not open theater room.');
+      } else {
+        setSoloMediaInput('');
+      }
+    } catch (err) {
+      setSoloError(err instanceof Error ? err.message : 'Could not open theater room.');
+    } finally {
+      setStartingSolo(false);
+    }
+  };
 
   if (!room) {
     return (
@@ -122,26 +144,66 @@ export const TheaterTab: React.FC<TheaterTabProps> = ({
               aria-hidden="true"
             />
             <div className="relative z-10 space-y-1.5">
-              <p className="text-xs font-medium text-[#FB7185]">Synchronized Theater</p>
+              <p className="text-xs font-medium text-[#FB7185]">Watch Solo or Together</p>
               <h1 className="font-display text-2xl font-bold text-white">
                 Open your screening room
               </h1>
               <p className="text-xs text-zinc-300">
-                Browse Google together, stream YouTube or movies on one shared screen with live controls.
+                Watch solo right away with any YouTube link, movie stream, or Google Browser — friends can still join later anytime.
               </p>
             </div>
           </div>
 
-          <div className="md:col-span-6 p-6 space-y-5 flex flex-col justify-center">
-            <button
-              type="button"
-              disabled={!connected}
-              onClick={() => void onCreateRoom()}
-              className="w-full min-h-[50px] px-5 rounded-xl bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-            >
-              <Play className="w-4 h-4 fill-current" />
-              <span>Start Watching Now</span>
-            </button>
+          <div className="md:col-span-6 p-6 space-y-4 flex flex-col justify-center">
+            <form onSubmit={handleOpenSoloTheater} className="space-y-3">
+              <div>
+                <label
+                  htmlFor="solo-media-input"
+                  className="block text-xs font-medium text-zinc-300 mb-1.5"
+                >
+                  Paste YouTube URL or Web Stream Link (optional)
+                </label>
+                <div className="relative">
+                  <Link2 className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    id="solo-media-input"
+                    type="text"
+                    value={soloMediaInput}
+                    onChange={(e) => setSoloMediaInput(e.target.value)}
+                    placeholder="https://youtube.com/watch?v=... or .mp4 / website"
+                    className="w-full min-h-[46px] pl-10 pr-4 rounded-xl bg-[#09090B] border border-white/[0.1] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E11D48]"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={!connected || startingSolo}
+                className="w-full min-h-[50px] px-5 rounded-xl bg-[#E11D48] hover:bg-[#BE123C] disabled:opacity-50 text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                {startingSolo ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current" />
+                )}
+                <span>
+                  {startingSolo
+                    ? 'Opening Theater...'
+                    : soloMediaInput.trim()
+                      ? 'Watch Solo · Open Link'
+                      : 'Watch Solo / Open Theater'}
+                </span>
+              </button>
+
+              <p className="text-[11px] text-zinc-400">
+                No friends required to start watching. Share your room code later if you want others to join.
+              </p>
+
+              {!connected && (
+                <p className="text-xs text-amber-300">Connecting to theater server...</p>
+              )}
+              {soloError && <p className="text-xs text-rose-400">{soloError}</p>}
+            </form>
 
             <button
               type="button"
